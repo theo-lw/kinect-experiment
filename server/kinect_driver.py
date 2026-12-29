@@ -31,8 +31,8 @@ LED_YELLOW = 3
 LED_BLINK_GREEN = 4
 LED_BLINK_RED_YELLOW = 6
 
-WIDTH = 640
-HEIGHT = 480
+FRAME_WIDTH = 640
+FRAME_HEIGHT = 480
 
 
 @dataclass
@@ -51,20 +51,20 @@ class KinectFrame:
     timestamp: float
     frame_id: int
     tilt_deg: float
-    accel: Tuple[float, float, float]
+    acceleration_mps2: Tuple[float, float, float]
     pitch_rad: float
     roll_rad: float
-    led: int
+    led_code: int
 
 
-def _load_library(name: str, candidates: list[str]) -> ctypes.CDLL:
-    for path in candidates:
-        if os.path.exists(path):
-            return ctypes.CDLL(path)
-    found = ctypes.util.find_library(name)
-    if found:
-        return ctypes.CDLL(found)
-    raise RuntimeError(f"Could not find native library '{name}'. Install via: brew install libfreenect")
+def _load_library(library_name: str, candidate_paths: list[str]) -> ctypes.CDLL:
+    for library_path in candidate_paths:
+        if os.path.exists(library_path):
+            return ctypes.CDLL(library_path)
+    system_library_path = ctypes.util.find_library(library_name)
+    if system_library_path:
+        return ctypes.CDLL(system_library_path)
+    raise RuntimeError(f"Could not find native library '{library_name}'. Install via: brew install libfreenect")
 
 
 def reset_kinect_usb_camera() -> bool:
@@ -86,7 +86,7 @@ def reset_kinect_usb_camera() -> bool:
         libusb.libusb_free_device_list.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int]
         libusb.libusb_exit.argtypes = [ctypes.c_void_p]
 
-        class Desc(ctypes.Structure):
+        class UsbDeviceDescriptor(ctypes.Structure):
             _fields_ = [
                 ("bLength", ctypes.c_uint8),
                 ("bDescriptorType", ctypes.c_uint8),
@@ -104,26 +104,26 @@ def reset_kinect_usb_camera() -> bool:
                 ("bNumConfigurations", ctypes.c_uint8),
             ]
 
-        ctx = ctypes.c_void_p()
-        if libusb.libusb_init(ctypes.byref(ctx)) != 0:
+        usb_context = ctypes.c_void_p()
+        if libusb.libusb_init(ctypes.byref(usb_context)) != 0:
             return False
-        devs = ctypes.POINTER(ctypes.c_void_p)()
-        cnt = libusb.libusb_get_device_list(ctx, ctypes.byref(devs))
-        reset_ok = False
-        for i in range(max(0, cnt)):
-            d = Desc()
-            if libusb.libusb_get_device_descriptor(devs[i], ctypes.byref(d)) == 0:
-                if d.idVendor == 0x045E and d.idProduct in (0x02AE, 0x02BF):
-                    handle = ctypes.c_void_p()
-                    if libusb.libusb_open(devs[i], ctypes.byref(handle)) == 0:
-                        reset_ok = libusb.libusb_reset_device(handle) == 0
-                        libusb.libusb_close(handle)
-        if cnt >= 0:
-            libusb.libusb_free_device_list(devs, 1)
-        libusb.libusb_exit(ctx)
-        if reset_ok:
+        device_list = ctypes.POINTER(ctypes.c_void_p)()
+        device_count = libusb.libusb_get_device_list(usb_context, ctypes.byref(device_list))
+        reset_succeeded = False
+        for device_idx in range(max(0, device_count)):
+            descriptor = UsbDeviceDescriptor()
+            if libusb.libusb_get_device_descriptor(device_list[device_idx], ctypes.byref(descriptor)) == 0:
+                if descriptor.idVendor == 0x045E and descriptor.idProduct in (0x02AE, 0x02BF):
+                    device_handle = ctypes.c_void_p()
+                    if libusb.libusb_open(device_list[device_idx], ctypes.byref(device_handle)) == 0:
+                        reset_succeeded = libusb.libusb_reset_device(device_handle) == 0
+                        libusb.libusb_close(device_handle)
+        if device_count >= 0:
+            libusb.libusb_free_device_list(device_list, 1)
+        libusb.libusb_exit(usb_context)
+        if reset_succeeded:
             time.sleep(0.25)
-        return reset_ok
+        return reset_succeeded
     except Exception:
         return False
 
@@ -131,11 +131,11 @@ def reset_kinect_usb_camera() -> bool:
 class KinectDriver:
     def __init__(self, device_index: int = 0) -> None:
         self.device_index = device_index
-        self._sync = _load_library(
+        self._freenect_sync = _load_library(
             "freenect_sync",
             ["/opt/homebrew/lib/libfreenect_sync.dylib", "/usr/local/lib/libfreenect_sync.dylib"],
         )
-        self._core = _load_library(
+        self._freenect_core = _load_library(
             "freenect",
             ["/opt/homebrew/lib/libfreenect.dylib", "/usr/local/lib/libfreenect.dylib"],
         )
@@ -151,45 +151,45 @@ class KinectDriver:
         self._latest_frame: Optional[KinectFrame] = None
         self._frame_event = threading.Event()
         self._stop_event = threading.Event()
-        self._cmd_queue: queue.Queue[Tuple[str, int]] = queue.Queue()
-        self._thread: Optional[threading.Thread] = None
+        self._command_queue: queue.Queue[Tuple[str, int]] = queue.Queue()
+        self._capture_thread: Optional[threading.Thread] = None
 
         self._tilt_deg: float = 0.0
-        self._accel: Tuple[float, float, float] = (0.0, 9.81, 0.0)
+        self._acceleration_mps2: Tuple[float, float, float] = (0.0, 9.81, 0.0)
         self._pitch_rad: float = 0.0
         self._roll_rad: float = 0.0
-        self._led: int = LED_GREEN
+        self._led_code: int = LED_GREEN
 
     def _configure_signatures(self) -> None:
-        self._sync.freenect_sync_get_video.argtypes = [
+        self._freenect_sync.freenect_sync_get_video.argtypes = [
             ctypes.POINTER(ctypes.c_void_p),
             ctypes.POINTER(ctypes.c_uint32),
             ctypes.c_int,
             ctypes.c_int,
         ]
-        self._sync.freenect_sync_get_video.restype = ctypes.c_int
+        self._freenect_sync.freenect_sync_get_video.restype = ctypes.c_int
 
-        self._sync.freenect_sync_get_depth.argtypes = [
+        self._freenect_sync.freenect_sync_get_depth.argtypes = [
             ctypes.POINTER(ctypes.c_void_p),
             ctypes.POINTER(ctypes.c_uint32),
             ctypes.c_int,
             ctypes.c_int,
         ]
-        self._sync.freenect_sync_get_depth.restype = ctypes.c_int
+        self._freenect_sync.freenect_sync_get_depth.restype = ctypes.c_int
 
-        self._sync.freenect_sync_set_tilt_degs.argtypes = [ctypes.c_int, ctypes.c_int]
-        self._sync.freenect_sync_set_tilt_degs.restype = ctypes.c_int
+        self._freenect_sync.freenect_sync_set_tilt_degs.argtypes = [ctypes.c_int, ctypes.c_int]
+        self._freenect_sync.freenect_sync_set_tilt_degs.restype = ctypes.c_int
 
-        self._sync.freenect_sync_set_led.argtypes = [ctypes.c_int, ctypes.c_int]
-        self._sync.freenect_sync_set_led.restype = ctypes.c_int
+        self._freenect_sync.freenect_sync_set_led.argtypes = [ctypes.c_int, ctypes.c_int]
+        self._freenect_sync.freenect_sync_set_led.restype = ctypes.c_int
 
-        self._sync.freenect_sync_get_tilt_state.argtypes = [
+        self._freenect_sync.freenect_sync_get_tilt_state.argtypes = [
             ctypes.POINTER(ctypes.c_void_p),
             ctypes.c_int,
         ]
-        self._sync.freenect_sync_get_tilt_state.restype = ctypes.c_int
+        self._freenect_sync.freenect_sync_get_tilt_state.restype = ctypes.c_int
 
-        self._sync.freenect_sync_camera_to_world.argtypes = [
+        self._freenect_sync.freenect_sync_camera_to_world.argtypes = [
             ctypes.c_int,
             ctypes.c_int,
             ctypes.c_int,
@@ -197,98 +197,108 @@ class KinectDriver:
             ctypes.POINTER(ctypes.c_double),
             ctypes.c_int,
         ]
-        self._sync.freenect_sync_camera_to_world.restype = ctypes.c_int
+        self._freenect_sync.freenect_sync_camera_to_world.restype = ctypes.c_int
 
-        self._sync.freenect_sync_stop.argtypes = []
-        self._sync.freenect_sync_stop.restype = None
+        self._freenect_sync.freenect_sync_stop.argtypes = []
+        self._freenect_sync.freenect_sync_stop.restype = None
 
-        self._core.freenect_get_mks_accel.argtypes = [
+        self._freenect_core.freenect_get_mks_accel.argtypes = [
             ctypes.c_void_p,
             ctypes.POINTER(ctypes.c_double),
             ctypes.POINTER(ctypes.c_double),
             ctypes.POINTER(ctypes.c_double),
         ]
-        self._core.freenect_get_mks_accel.restype = None
+        self._freenect_core.freenect_get_mks_accel.restype = None
 
-        self._core.freenect_get_tilt_degs.argtypes = [ctypes.c_void_p]
-        self._core.freenect_get_tilt_degs.restype = ctypes.c_double
+        self._freenect_core.freenect_get_tilt_degs.argtypes = [ctypes.c_void_p]
+        self._freenect_core.freenect_get_tilt_degs.restype = ctypes.c_double
 
     def _calibrate_intrinsics(self) -> None:
         try:
-            wz = 1000
-            wx0, wy0 = ctypes.c_double(), ctypes.c_double()
-            wx1, wy1 = ctypes.c_double(), ctypes.c_double()
-            wx2, wy2 = ctypes.c_double(), ctypes.c_double()
-            r0 = self._sync.freenect_sync_camera_to_world(320, 240, wz, ctypes.byref(wx0), ctypes.byref(wy0), self.device_index)
-            r1 = self._sync.freenect_sync_camera_to_world(420, 240, wz, ctypes.byref(wx1), ctypes.byref(wy1), self.device_index)
-            r2 = self._sync.freenect_sync_camera_to_world(320, 340, wz, ctypes.byref(wx2), ctypes.byref(wy2), self.device_index)
-            if r0 == 0 and r1 == 0 and r2 == 0:
-                dx = (wx1.value - wx0.value) / 100.0
-                dy = (wy2.value - wy0.value) / 100.0
-                if abs(dx) > 1e-4 and abs(dy) > 1e-4:
-                    fx = abs(wz / dx)
-                    fy = abs(wz / dy)
-                    cx = 320.0 - wx0.value / dx
-                    cy = 240.0 - wy0.value / dy
-                    if 400.0 < fx < 800.0 and 400.0 < fy < 800.0:
-                        self.intrinsics = CameraIntrinsics(fx=fx, fy=fy, cx=cx, cy=cy)
+            reference_depth_mm = 1000
+            world_x_center, world_y_center = ctypes.c_double(), ctypes.c_double()
+            world_x_right, world_y_right = ctypes.c_double(), ctypes.c_double()
+            world_x_bottom, world_y_bottom = ctypes.c_double(), ctypes.c_double()
+            status_center = self._freenect_sync.freenect_sync_camera_to_world(
+                320, 240, reference_depth_mm, ctypes.byref(world_x_center), ctypes.byref(world_y_center), self.device_index
+            )
+            status_right = self._freenect_sync.freenect_sync_camera_to_world(
+                420, 240, reference_depth_mm, ctypes.byref(world_x_right), ctypes.byref(world_y_right), self.device_index
+            )
+            status_bottom = self._freenect_sync.freenect_sync_camera_to_world(
+                320, 340, reference_depth_mm, ctypes.byref(world_x_bottom), ctypes.byref(world_y_bottom), self.device_index
+            )
+            if status_center == 0 and status_right == 0 and status_bottom == 0:
+                mm_per_pixel_x = (world_x_right.value - world_x_center.value) / 100.0
+                mm_per_pixel_y = (world_y_bottom.value - world_y_center.value) / 100.0
+                if abs(mm_per_pixel_x) > 1e-4 and abs(mm_per_pixel_y) > 1e-4:
+                    focal_x = abs(reference_depth_mm / mm_per_pixel_x)
+                    focal_y = abs(reference_depth_mm / mm_per_pixel_y)
+                    principal_x = 320.0 - world_x_center.value / mm_per_pixel_x
+                    principal_y = 240.0 - world_y_center.value / mm_per_pixel_y
+                    if 400.0 < focal_x < 800.0 and 400.0 < focal_y < 800.0:
+                        self.intrinsics = CameraIntrinsics(
+                            fx=focal_x, fy=focal_y, cx=principal_x, cy=principal_y
+                        )
         except Exception:
             pass
 
     def _poll_tilt_and_accel(self) -> None:
-        state_ptr = ctypes.c_void_p()
-        rc = self._sync.freenect_sync_get_tilt_state(ctypes.byref(state_ptr), self.device_index)
-        if rc != 0 or not state_ptr.value:
+        tilt_state_ptr = ctypes.c_void_p()
+        status_code = self._freenect_sync.freenect_sync_get_tilt_state(ctypes.byref(tilt_state_ptr), self.device_index)
+        if status_code != 0 or not tilt_state_ptr.value:
             return
 
-        ax, ay, az = ctypes.c_double(), ctypes.c_double(), ctypes.c_double()
-        self._core.freenect_get_mks_accel(state_ptr, ctypes.byref(ax), ctypes.byref(ay), ctypes.byref(az))
-        deg = float(self._core.freenect_get_tilt_degs(state_ptr))
+        accel_x_c, accel_y_c, accel_z_c = ctypes.c_double(), ctypes.c_double(), ctypes.c_double()
+        self._freenect_core.freenect_get_mks_accel(
+            tilt_state_ptr, ctypes.byref(accel_x_c), ctypes.byref(accel_y_c), ctypes.byref(accel_z_c)
+        )
+        tilt_degrees = float(self._freenect_core.freenect_get_tilt_degs(tilt_state_ptr))
 
-        x_val, y_val, z_val = float(ax.value), float(ay.value), float(az.value)
-        self._accel = (x_val, y_val, z_val)
-        if -60.0 <= deg <= 60.0:
-            self._tilt_deg = deg
+        accel_x, accel_y, accel_z = float(accel_x_c.value), float(accel_y_c.value), float(accel_z_c.value)
+        self._acceleration_mps2 = (accel_x, accel_y, accel_z)
+        if -60.0 <= tilt_degrees <= 60.0:
+            self._tilt_deg = tilt_degrees
 
-        g_norm = math.sqrt(x_val * x_val + y_val * y_val + z_val * z_val)
-        if g_norm > 2.0:
-            pitch = math.atan2(z_val, math.copysign(max(abs(y_val), 1e-3), y_val))
-            roll = math.atan2(-x_val, math.copysign(max(abs(y_val), 1e-3), y_val))
+        gravity_magnitude = math.sqrt(accel_x * accel_x + accel_y * accel_y + accel_z * accel_z)
+        if gravity_magnitude > 2.0:
+            pitch = math.atan2(accel_z, math.copysign(max(abs(accel_y), 1e-3), accel_y))
+            roll = math.atan2(-accel_x, math.copysign(max(abs(accel_y), 1e-3), accel_y))
             pitch = max(-0.78, min(0.78, pitch))
             roll = max(-0.78, min(0.78, roll))
-            alpha = 0.28
-            self._pitch_rad = (1.0 - alpha) * self._pitch_rad + alpha * pitch
-            self._roll_rad = (1.0 - alpha) * self._roll_rad + alpha * roll
+            smoothing_factor = 0.28
+            self._pitch_rad = (1.0 - smoothing_factor) * self._pitch_rad + smoothing_factor * pitch
+            self._roll_rad = (1.0 - smoothing_factor) * self._roll_rad + smoothing_factor * roll
 
     def set_rgb_enabled(self, enabled: bool) -> None:
         self.rgb_enabled = bool(enabled)
 
     def start(self) -> None:
-        if self._thread and self._thread.is_alive():
+        if self._capture_thread and self._capture_thread.is_alive():
             return
         # Ensure clean USB state before starting libfreenect_sync isochronous transfers
         reset_kinect_usb_camera()
         self._stop_event.clear()
-        self._thread = threading.Thread(target=self._capture_loop, name="kinect-capture", daemon=True)
-        self._thread.start()
+        self._capture_thread = threading.Thread(target=self._capture_loop, name="kinect-capture", daemon=True)
+        self._capture_thread.start()
 
     def stop(self) -> None:
         self._stop_event.set()
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=3.0)
+        if self._capture_thread and self._capture_thread.is_alive():
+            self._capture_thread.join(timeout=3.0)
         try:
-            self._sync.freenect_sync_stop()
+            self._freenect_sync.freenect_sync_stop()
         except Exception:
             pass
         self.connected = False
 
     def set_tilt(self, angle_deg: int) -> None:
-        clamped = max(-27, min(27, int(angle_deg)))
-        self._cmd_queue.put(("tilt", clamped))
+        clamped_angle_deg = max(-27, min(27, int(angle_deg)))
+        self._command_queue.put(("tilt", clamped_angle_deg))
 
     def set_led(self, led_code: int) -> None:
         if led_code in (LED_OFF, LED_GREEN, LED_RED, LED_YELLOW, LED_BLINK_GREEN, LED_BLINK_RED_YELLOW):
-            self._cmd_queue.put(("led", int(led_code)))
+            self._command_queue.put(("led", int(led_code)))
 
     def get_latest_frame(self, timeout: float = 0.05) -> Optional[KinectFrame]:
         self._frame_event.wait(timeout=timeout)
@@ -296,68 +306,68 @@ class KinectDriver:
             return self._latest_frame
 
     def _drain_commands(self) -> None:
-        while not self._cmd_queue.empty():
+        while not self._command_queue.empty():
             try:
-                cmd, val = self._cmd_queue.get_nowait()
+                command, value = self._command_queue.get_nowait()
             except queue.Empty:
                 break
             try:
-                if cmd == "tilt":
-                    self._sync.freenect_sync_set_tilt_degs(val, self.device_index)
-                elif cmd == "led":
-                    rc = self._sync.freenect_sync_set_led(val, self.device_index)
-                    if rc == 0:
-                        self._led = val
+                if command == "tilt":
+                    self._freenect_sync.freenect_sync_set_tilt_degs(value, self.device_index)
+                elif command == "led":
+                    status_code = self._freenect_sync.freenect_sync_set_led(value, self.device_index)
+                    if status_code == 0:
+                        self._led_code = value
             except Exception:
                 pass
 
     def _capture_loop(self) -> None:
-        vid_ptr = ctypes.c_void_p()
-        vid_ts = ctypes.c_uint32()
-        dep_ptr = ctypes.c_void_p()
-        dep_ts = ctypes.c_uint32()
+        video_ptr = ctypes.c_void_p()
+        video_timestamp = ctypes.c_uint32()
+        depth_ptr = ctypes.c_void_p()
+        depth_timestamp = ctypes.c_uint32()
 
         frame_id = 0
         calibrated = False
         last_tilt_poll = 0.0
-        fps_t0 = time.monotonic()
-        fps_frames = 0
+        fps_window_start = time.monotonic()
+        fps_frame_count = 0
 
-        self._cmd_queue.put(("led", LED_GREEN))
+        self._command_queue.put(("led", LED_GREEN))
 
         while not self._stop_event.is_set():
             self._drain_commands()
 
-            want_rgb = self.rgb_enabled
-            depth_fmt = FREENECT_DEPTH_REGISTERED if want_rgb else FREENECT_DEPTH_MM
+            capture_rgb = self.rgb_enabled
+            depth_format = FREENECT_DEPTH_REGISTERED if capture_rgb else FREENECT_DEPTH_MM
 
-            rd = self._sync.freenect_sync_get_depth(
-                ctypes.byref(dep_ptr),
-                ctypes.byref(dep_ts),
+            depth_status = self._freenect_sync.freenect_sync_get_depth(
+                ctypes.byref(depth_ptr),
+                ctypes.byref(depth_timestamp),
                 self.device_index,
-                depth_fmt,
+                depth_format,
             )
 
-            if rd != 0 or not dep_ptr.value:
+            if depth_status != 0 or not depth_ptr.value:
                 self.connected = False
-                self.last_error = f"Kinect IR depth read failed (rc={rd})"
+                self.last_error = f"Kinect IR depth read failed (rc={depth_status})"
                 time.sleep(0.2)
                 continue
 
-            dep_buf = (ctypes.c_uint16 * (WIDTH * HEIGHT)).from_address(dep_ptr.value)
-            depth_mm = np.ctypeslib.as_array(dep_buf).reshape((HEIGHT, WIDTH)).copy()
+            depth_buffer = (ctypes.c_uint16 * (FRAME_WIDTH * FRAME_HEIGHT)).from_address(depth_ptr.value)
+            depth_mm = np.ctypeslib.as_array(depth_buffer).reshape((FRAME_HEIGHT, FRAME_WIDTH)).copy()
 
             rgb: Optional[np.ndarray] = None
-            if want_rgb:
-                rv = self._sync.freenect_sync_get_video(
-                    ctypes.byref(vid_ptr),
-                    ctypes.byref(vid_ts),
+            if capture_rgb:
+                video_status = self._freenect_sync.freenect_sync_get_video(
+                    ctypes.byref(video_ptr),
+                    ctypes.byref(video_timestamp),
                     self.device_index,
                     FREENECT_VIDEO_RGB,
                 )
-                if rv == 0 and vid_ptr.value:
-                    rgb_buf = (ctypes.c_uint8 * (WIDTH * HEIGHT * 3)).from_address(vid_ptr.value)
-                    rgb = np.ctypeslib.as_array(rgb_buf).reshape((HEIGHT, WIDTH, 3)).copy()
+                if video_status == 0 and video_ptr.value:
+                    rgb_buffer = (ctypes.c_uint8 * (FRAME_WIDTH * FRAME_HEIGHT * 3)).from_address(video_ptr.value)
+                    rgb = np.ctypeslib.as_array(rgb_buffer).reshape((FRAME_HEIGHT, FRAME_WIDTH, 3)).copy()
 
             if not calibrated:
                 self._calibrate_intrinsics()
@@ -369,12 +379,12 @@ class KinectDriver:
                 last_tilt_poll = now
 
             frame_id += 1
-            fps_frames += 1
-            dt = now - fps_t0
-            if dt >= 0.5:
-                self.fps = fps_frames / dt
-                fps_t0 = now
-                fps_frames = 0
+            fps_frame_count += 1
+            elapsed_sec = now - fps_window_start
+            if elapsed_sec >= 0.5:
+                self.fps = fps_frame_count / elapsed_sec
+                fps_window_start = now
+                fps_frame_count = 0
 
             self.connected = True
             self.last_error = None
@@ -382,14 +392,14 @@ class KinectDriver:
             frame = KinectFrame(
                 depth_mm=depth_mm,
                 rgb=rgb,
-                registered=want_rgb,
+                registered=capture_rgb,
                 timestamp=time.time(),
                 frame_id=frame_id,
                 tilt_deg=self._tilt_deg,
-                accel=self._accel,
+                acceleration_mps2=self._acceleration_mps2,
                 pitch_rad=self._pitch_rad,
                 roll_rad=self._roll_rad,
-                led=self._led,
+                led_code=self._led_code,
             )
             with self._lock:
                 self._latest_frame = frame

@@ -29,13 +29,13 @@ DIST_DIR = ROOT_DIR / "frontend" / "dist"
 
 @dataclass
 class ClientSubscription:
-    ws: WebSocket
+    websocket: WebSocket
     point_cloud: bool = True
     cloud_stride: int = 4
     cloud_needs_rgb: bool = False
     preview_mode: str = "relief"  # "relief" (dark-room IR!) | "depth" | "rgb" | "off"
-    last_cloud_sent: float = 0.0
-    last_preview_sent: float = 0.0
+    last_point_cloud_sent_at: float = 0.0
+    last_preview_sent_at: float = 0.0
 
 
 class StreamHub:
@@ -46,59 +46,59 @@ class StreamHub:
         self.latest_skeletons: List[dict] = []
         self.pipeline_fps: float = 0.0
         self.inference_ms: float = 0.0
-        self._task: Optional[asyncio.Task] = None
+        self._broadcast_task: Optional[asyncio.Task] = None
         self._running = False
 
     def _sync_rgb_demand(self) -> None:
         # Only pull RGB from USB if tracking mode is rgb_depth OR a client wants RGB preview/point-cloud!
-        need_rgb = self.tracker.tracking_mode == "rgb_depth" or any(
-            (c.preview_mode == "rgb") or (c.point_cloud and c.cloud_needs_rgb)
-            for c in self.clients.values()
+        requires_rgb = self.tracker.tracking_mode == "rgb_depth" or any(
+            (client.preview_mode == "rgb") or (client.point_cloud and client.cloud_needs_rgb)
+            for client in self.clients.values()
         )
-        self.driver.set_rgb_enabled(need_rgb)
+        self.driver.set_rgb_enabled(requires_rgb)
 
     async def start(self) -> None:
         self.driver.start()
         self._running = True
-        self._task = asyncio.create_task(self._broadcast_loop())
+        self._broadcast_task = asyncio.create_task(self._broadcast_loop())
 
     async def stop(self) -> None:
         self._running = False
-        if self._task:
-            self._task.cancel()
+        if self._broadcast_task:
+            self._broadcast_task.cancel()
             try:
-                await self._task
+                await self._broadcast_task
             except asyncio.CancelledError:
                 pass
         self.driver.stop()
         self.tracker.close()
 
     async def _broadcast_loop(self) -> None:
-        loop = asyncio.get_running_loop()
+        event_loop = asyncio.get_running_loop()
         last_frame_id = -1
-        fps_t0 = time.monotonic()
-        fps_count = 0
+        fps_window_start = time.monotonic()
+        fps_frame_count = 0
 
         while self._running:
-            frame = await loop.run_in_executor(None, self.driver.get_latest_frame, 0.05)
+            frame = await event_loop.run_in_executor(None, self.driver.get_latest_frame, 0.05)
             if frame is None or frame.frame_id == last_frame_id:
                 await asyncio.sleep(0.002)
                 continue
             last_frame_id = frame.frame_id
 
-            t0 = time.monotonic()
-            skeletons = await loop.run_in_executor(
+            inference_start = time.monotonic()
+            skeletons = await event_loop.run_in_executor(
                 None, self.tracker.track, frame, self.driver.intrinsics
             )
-            self.inference_ms = (time.monotonic() - t0) * 1000.0
+            self.inference_ms = (time.monotonic() - inference_start) * 1000.0
             self.latest_skeletons = skeletons
 
-            fps_count += 1
+            fps_frame_count += 1
             now = time.monotonic()
-            if now - fps_t0 >= 0.5:
-                self.pipeline_fps = fps_count / (now - fps_t0)
-                fps_t0 = now
-                fps_count = 0
+            if now - fps_window_start >= 0.5:
+                self.pipeline_fps = fps_frame_count / (now - fps_window_start)
+                fps_window_start = now
+                fps_frame_count = 0
 
             if not self.clients:
                 continue
@@ -113,28 +113,28 @@ class StreamHub:
                 "connected": self.driver.connected,
                 "tracking_mode": self.tracker.tracking_mode,
                 "model_quality": self.tracker.model_quality,
-                "bg_locked": self.tracker.bg_locked,
+                "bg_locked": self.tracker.background_locked,
                 "rgb_active": self.driver.rgb_enabled,
                 "tilt_deg": round(frame.tilt_deg, 1),
-                "accel": [round(a, 2) for a in frame.accel],
+                "accel": [round(axis_val, 2) for axis_val in frame.acceleration_mps2],
                 "pitch_rad": round(frame.pitch_rad, 4),
                 "roll_rad": round(frame.roll_rad, 4),
-                "led": frame.led,
+                "led": frame.led_code,
                 "skeletons": skeletons,
             })
 
             cloud_cache: Dict[int, bytes] = {}
             preview_cache: Dict[str, Optional[bytes]] = {}
-            dead_clients: List[int] = []
+            disconnected_client_ids: List[int] = []
 
-            for cid, sub in list(self.clients.items()):
+            for client_id, subscription in list(self.clients.items()):
                 try:
-                    await sub.ws.send_text(payload_json)
+                    await subscription.websocket.send_text(payload_json)
 
-                    if sub.point_cloud and (now - sub.last_cloud_sent) >= 0.032:
-                        stride = sub.cloud_stride
+                    if subscription.point_cloud and (now - subscription.last_point_cloud_sent_at) >= 0.032:
+                        stride = subscription.cloud_stride
                         if stride not in cloud_cache:
-                            cloud_cache[stride] = await loop.run_in_executor(
+                            cloud_cache[stride] = await event_loop.run_in_executor(
                                 None,
                                 self.tracker.build_point_cloud_packet,
                                 frame,
@@ -142,29 +142,29 @@ class StreamHub:
                                 stride,
                                 True,
                             )
-                        await sub.ws.send_bytes(cloud_cache[stride])
-                        sub.last_cloud_sent = now
+                        await subscription.websocket.send_bytes(cloud_cache[stride])
+                        subscription.last_point_cloud_sent_at = now
 
-                    if sub.preview_mode != "off" and (now - sub.last_preview_sent) >= 0.066:
-                        mode = sub.preview_mode
+                    if subscription.preview_mode != "off" and (now - subscription.last_preview_sent_at) >= 0.066:
+                        mode = subscription.preview_mode
                         if mode not in preview_cache:
-                            preview_cache[mode] = await loop.run_in_executor(
+                            preview_cache[mode] = await event_loop.run_in_executor(
                                 None,
                                 self.tracker.build_preview_packet,
                                 frame,
                                 mode,
                                 skeletons,
                             )
-                        pkt = preview_cache[mode]
-                        if pkt is not None:
-                            await sub.ws.send_bytes(pkt)
-                            sub.last_preview_sent = now
+                        preview_packet = preview_cache[mode]
+                        if preview_packet is not None:
+                            await subscription.websocket.send_bytes(preview_packet)
+                            subscription.last_preview_sent_at = now
                 except Exception:
-                    dead_clients.append(cid)
+                    disconnected_client_ids.append(client_id)
 
-            if dead_clients:
-                for cid in dead_clients:
-                    self.clients.pop(cid, None)
+            if disconnected_client_ids:
+                for client_id in disconnected_client_ids:
+                    self.clients.pop(client_id, None)
                 self._sync_rgb_demand()
 
 
@@ -198,7 +198,7 @@ async def api_status():
         "error": hub.driver.last_error,
         "tracking_mode": hub.tracker.tracking_mode,
         "model_quality": hub.tracker.model_quality,
-        "bg_locked": hub.tracker.bg_locked,
+        "bg_locked": hub.tracker.background_locked,
         "rgb_active": hub.driver.rgb_enabled,
         "kinect_fps": round(hub.driver.fps, 1),
         "pipeline_fps": round(hub.pipeline_fps, 1),
@@ -216,31 +216,31 @@ async def api_status():
 
 
 @app.post("/api/tilt")
-async def api_tilt(req: TiltRequest):
-    hub.driver.set_tilt(req.angle)
-    return {"ok": True, "angle": max(-27, min(27, req.angle))}
+async def api_tilt(request: TiltRequest):
+    hub.driver.set_tilt(request.angle)
+    return {"ok": True, "angle": max(-27, min(27, request.angle))}
 
 
 @app.post("/api/led")
-async def api_led(req: LedRequest):
-    hub.driver.set_led(req.led)
-    return {"ok": True, "led": req.led}
+async def api_led(request: LedRequest):
+    hub.driver.set_led(request.led)
+    return {"ok": True, "led": request.led}
 
 
 @app.websocket("/ws")
-async def websocket_endpoint(ws: WebSocket):
-    await ws.accept()
-    sub = ClientSubscription(ws=ws)
-    cid = id(ws)
-    hub.clients[cid] = sub
+async def websocket_endpoint(websocket: WebSocket):
+    await websocket.accept()
+    subscription = ClientSubscription(websocket=websocket)
+    client_id = id(websocket)
+    hub.clients[client_id] = subscription
     hub._sync_rgb_demand()
 
-    await ws.send_text(json.dumps({
+    await websocket.send_text(json.dumps({
         "type": "hello",
         "connections": SKELETON_CONNECTIONS,
         "tracking_mode": hub.tracker.tracking_mode,
         "model_quality": hub.tracker.model_quality,
-        "bg_locked": hub.tracker.bg_locked,
+        "bg_locked": hub.tracker.background_locked,
         "intrinsics": {
             "fx": hub.driver.intrinsics.fx,
             "fy": hub.driver.intrinsics.fy,
@@ -251,42 +251,42 @@ async def websocket_endpoint(ws: WebSocket):
 
     try:
         while True:
-            raw = await ws.receive_text()
-            msg = json.loads(raw)
-            cmd = msg.get("cmd")
-            if cmd == "set_tilt":
-                hub.driver.set_tilt(int(msg.get("angle", 0)))
-            elif cmd == "set_led":
-                hub.driver.set_led(int(msg.get("led", LED_GREEN)))
-            elif cmd == "lock_bg":
+            raw_message = await websocket.receive_text()
+            message = json.loads(raw_message)
+            command = message.get("cmd")
+            if command == "set_tilt":
+                hub.driver.set_tilt(int(message.get("angle", 0)))
+            elif command == "set_led":
+                hub.driver.set_led(int(message.get("led", LED_GREEN)))
+            elif command == "lock_bg":
                 hub.tracker.start_background_capture()
-            elif cmd == "clear_bg":
+            elif command == "clear_bg":
                 hub.tracker.clear_background()
-            elif cmd == "set_tracking_mode":
-                mode = msg.get("mode")
+            elif command == "set_tracking_mode":
+                mode = message.get("mode")
                 if mode in ("ir_depth", "rgb_depth"):
                     hub.tracker.tracking_mode = mode
                     hub._sync_rgb_demand()
-            elif cmd == "set_model_quality":
-                q = msg.get("quality")
-                if q in ("lite", "full"):
-                    hub.tracker.set_model_quality(q)
-            elif cmd == "config":
-                if "point_cloud" in msg:
-                    sub.point_cloud = bool(msg["point_cloud"])
-                if "cloud_stride" in msg:
-                    sub.cloud_stride = max(2, min(8, int(msg["cloud_stride"])))
-                if "cloud_needs_rgb" in msg:
-                    sub.cloud_needs_rgb = bool(msg["cloud_needs_rgb"])
-                if "preview_mode" in msg and msg["preview_mode"] in ("off", "relief", "depth", "rgb"):
-                    sub.preview_mode = msg["preview_mode"]
+            elif command == "set_model_quality":
+                quality = message.get("quality")
+                if quality in ("lite", "full"):
+                    hub.tracker.set_model_quality(quality)
+            elif command == "config":
+                if "point_cloud" in message:
+                    subscription.point_cloud = bool(message["point_cloud"])
+                if "cloud_stride" in message:
+                    subscription.cloud_stride = max(2, min(8, int(message["cloud_stride"])))
+                if "cloud_needs_rgb" in message:
+                    subscription.cloud_needs_rgb = bool(message["cloud_needs_rgb"])
+                if "preview_mode" in message and message["preview_mode"] in ("off", "relief", "depth", "rgb"):
+                    subscription.preview_mode = message["preview_mode"]
                 hub._sync_rgb_demand()
     except WebSocketDisconnect:
         pass
     except Exception:
         pass
     finally:
-        hub.clients.pop(cid, None)
+        hub.clients.pop(client_id, None)
         hub._sync_rgb_demand()
 
 
@@ -297,7 +297,7 @@ if DIST_DIR.exists():
 
     @app.get("/{full_path:path}")
     async def serve_spa(full_path: str):
-        candidate = DIST_DIR / full_path
-        if full_path and candidate.is_file():
-            return FileResponse(str(candidate))
+        requested_file = DIST_DIR / full_path
+        if full_path and requested_file.is_file():
+            return FileResponse(str(requested_file))
         return FileResponse(str(DIST_DIR / "index.html"))
