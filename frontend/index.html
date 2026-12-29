@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Kinect 360 // Dark-Room WebGPU Gaming Skeleton Studio</title>
+  </head>
+  <body>
+    <div id="viewport"></div>
+
+    <!-- Top-Left Telemetry Header -->
+    <header class="hud-panel hud-topbar">
+      <div class="brand">
+        <span class="pulse-dot" id="status-dot"></span>
+        <div>
+          <h1>KINECT 360 <span class="accent">IR · WEBGPU</span></h1>
+          <div class="subline" id="status-text">Connecting to Xbox 360 Kinect...</div>
+        </div>
+      </div>
+
+      <div class="badges">
+        <span class="badge badge-gpu" id="renderer-badge">INIT WEBGPU...</span>
+        <span class="badge" id="fps-badge">-- FPS</span>
+        <span class="badge" id="latency-badge">TRACK --ms</span>
+        <span class="badge" id="skel-badge">0 BODIES</span>
+        <span class="badge" id="vel-badge">0.0 m/s</span>
+      </div>
+    </header>
+
+    <!-- Bottom-Left Tracked Bodies & Dark-Room Telemetry -->
+    <aside class="hud-panel hud-legend" id="skeleton-list">
+      <div class="panel-title">TRACKED BODIES (ACTIVE IR DEPTH)</div>
+      <div class="empty-hint" id="empty-hint">Step 1.0 – 3.5m in front of the Kinect (works in pitch-black darkness!)</div>
+    </aside>
+
+    <!-- Top-Right Studio & Hardware Control Dock -->
+    <aside class="hud-panel hud-controls" id="control-dock">
+      <div class="panel-header">
+        <span class="panel-title">GAMING &amp; KINECT CONTROLS</span>
+        <button class="icon-btn" id="toggle-dock-btn" title="Collapse">−</button>
+      </div>
+
+      <div class="controls-body" id="controls-body">
+        <section class="ctrl-group">
+          <div class="ctrl-label">TRACKING SENSOR ENGINE</div>
+          <div class="pill-grid" id="track-mode-pills">
+            <button class="pill active" data-track-mode="ir_depth" title="100% 830nm IR Depth — works in pitch darkness">IR Dark-Room</button>
+            <button class="pill" data-track-mode="rgb_depth" title="RGB camera + registered depth fusion">RGB + Depth</button>
+          </div>
+          <div class="pill-grid" id="quality-pills">
+            <button class="pill active" data-quality="lite">Gaming (~8ms)</button>
+            <button class="pill" data-quality="full">Precision (~13ms)</button>
+          </div>
+          <div class="pill-grid">
+            <button class="pill" id="btn-lock-bg">Lock Room BG</button>
+            <button class="pill" id="btn-clear-bg">Clear BG</button>
+          </div>
+        </section>
+
+        <section class="ctrl-group">
+          <div class="ctrl-label">CAMERA VIEW</div>
+          <div class="pill-grid">
+            <button class="pill active" data-cam="orbit">3/4 Stage</button>
+            <button class="pill" data-cam="front">Front</button>
+            <button class="pill" data-cam="side">Side</button>
+            <button class="pill" data-cam="top">Top</button>
+            <button class="pill" data-cam="pov">Sensor POV</button>
+          </div>
+        </section>
+
+        <section class="ctrl-group">
+          <div class="ctrl-label">WEBGPU VOLUMETRICS</div>
+          <div class="toggle-row">
+            <span>3D IR Point Cloud</span>
+            <label class="switch">
+              <input type="checkbox" id="opt-cloud" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="pill-grid three-col" id="cloud-mode-pills">
+            <button class="pill active" data-cloud-mode="1">Depth</button>
+            <button class="pill" data-cloud-mode="2">Hologram</button>
+            <button class="pill" data-cloud-mode="0">True RGB</button>
+          </div>
+          <div class="range-row">
+            <span>Point Size <strong id="val-ptsize">1.8 cm</strong></span>
+            <input type="range" id="opt-ptsize" min="0.006" max="0.036" step="0.002" value="0.018" />
+          </div>
+          <div class="toggle-row">
+            <span>GPU Compute Swarm</span>
+            <label class="switch">
+              <input type="checkbox" id="opt-swarm" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="toggle-row">
+            <span>Motion Trails</span>
+            <label class="switch">
+              <input type="checkbox" id="opt-trails" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="toggle-row">
+            <span>Bloom Glow</span>
+            <label class="switch">
+              <input type="checkbox" id="opt-bloom" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="toggle-row">
+            <span>Mirror Stage</span>
+            <label class="switch">
+              <input type="checkbox" id="opt-mirror" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="toggle-row">
+            <span>IMU Auto-Level Floor</span>
+            <label class="switch">
+              <input type="checkbox" id="opt-autolevel" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="toggle-row">
+            <span>Sensor FOV Frustum</span>
+            <label class="switch">
+              <input type="checkbox" id="opt-frustum" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
+        </section>
+
+        <section class="ctrl-group">
+          <div class="ctrl-label">KINECT MOTOR &amp; LED</div>
+          <div class="range-row">
+            <span>Motor Tilt <strong id="val-tilt">0°</strong></span>
+            <input type="range" id="opt-tilt" min="-27" max="27" step="1" value="0" />
+          </div>
+          <div class="imu-readout" id="imu-readout">IMU: -- m/s²</div>
+          <div class="pill-grid three-col" id="led-pills">
+            <button class="pill active" data-led="1">Green</button>
+            <button class="pill" data-led="2">Red</button>
+            <button class="pill" data-led="3">Yellow</button>
+            <button class="pill" data-led="4">Blink</button>
+            <button class="pill" data-led="6">Alert</button>
+            <button class="pill" data-led="0">Off</button>
+          </div>
+        </section>
+      </div>
+    </aside>
+
+    <!-- Bottom-Right Live Kinect IR Depth / Relief PiP -->
+    <aside class="hud-panel hud-pip">
+      <div class="pip-header">
+        <span class="panel-title">SENSOR FEED</span>
+        <div class="pip-tabs" id="pip-tabs">
+          <button class="mini-pill active" data-pip="relief">IR</button>
+          <button class="mini-pill" data-pip="depth">DEPTH</button>
+          <button class="mini-pill" data-pip="rgb">RGB</button>
+          <button class="mini-pill" data-pip="off">OFF</button>
+        </div>
+      </div>
+      <div class="pip-frame" id="pip-frame">
+        <img id="pip-img" alt="Kinect active IR sensor feed" />
+      </div>
+    </aside>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
