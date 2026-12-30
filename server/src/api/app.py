@@ -18,10 +18,10 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from .kinect_driver import KinectDriver, LED_GREEN
-from .tracker import KinectSkeletonTracker, SKELETON_CONNECTIONS
+from ..kinect_feed.kinect_driver import KinectDriver, LED_GREEN
+from ..kinect_feed.tracker import KinectSkeletonTracker, SKELETON_CONNECTIONS
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
+ROOT_DIR = Path(__file__).resolve().parents[3]
 LITE_MODEL_PATH = ROOT_DIR / "models" / "pose_landmarker_lite.task"
 FULL_MODEL_PATH = ROOT_DIR / "models" / "pose_landmarker_full.task"
 DIST_DIR = ROOT_DIR / "frontend" / "dist"
