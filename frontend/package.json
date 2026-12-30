@@ -5,13 +5,16 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build",
     "preview": "vite preview"
   },
   "dependencies": {
     "three": "^0.175.0"
   },
   "devDependencies": {
+    "@types/three": "^0.175.0",
+    "typescript": "^7.1.2",
     "vite": "^6.2.0"
   }
 }

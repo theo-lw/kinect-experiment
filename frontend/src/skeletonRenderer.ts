@@ -14,14 +14,23 @@ import {
   mix,
 } from 'three/tsl';
 
-export const SKELETON_PALETTES = [
+import type { BoneConnection, SkeletonData } from './types';
+
+export interface SkeletonPalette {
+  readonly name: string;
+  readonly hex: string;
+  readonly primary: number;
+  readonly accent: number;
+}
+
+export const SKELETON_PALETTES: readonly SkeletonPalette[] = [
   { name: 'Cyan', hex: '#2ef2ff', primary: 0x2ef2ff, accent: 0x82b4ff },
   { name: 'Magenta', hex: '#ff42d8', primary: 0xff42d8, accent: 0xff92f0 },
   { name: 'Emerald', hex: '#38ff9c', primary: 0x38ff9c, accent: 0xa6ffd4 },
   { name: 'Amber', hex: '#ffb838', primary: 0xffb838, accent: 0xffe08a },
 ];
 
-export const DEFAULT_CONNECTIONS = [
+export const DEFAULT_CONNECTIONS: readonly BoneConnection[] = [
   [0, 1], [1, 2], [2, 3], [3, 7],
   [0, 4], [4, 5], [5, 6], [6, 8],
   [9, 10],
@@ -32,14 +41,13 @@ export const DEFAULT_CONNECTIONS = [
   [24, 26], [26, 28], [28, 30], [28, 32], [30, 32],
 ];
 
-const MAJOR_JOINTS = new Set([0, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28]);
-const FACE_JOINTS = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-const TRAIL_JOINTS = [15, 16, 27, 28];
+const MAJOR_JOINTS = new Set<number>([0, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28]);
+const FACE_JOINTS = new Set<number>([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+const TRAIL_JOINTS: readonly number[] = [15, 16, 27, 28];
 const TRAIL_LENGTH = 28;
 
 const UP_VEC = new THREE.Vector3(0, 1, 0);
 const TMP_A = new THREE.Vector3();
-const TMP_B = new THREE.Vector3();
 const TMP_DIR = new THREE.Vector3();
 const TMP_MID = new THREE.Vector3();
 const TMP_QUAT = new THREE.Quaternion();
@@ -48,7 +56,25 @@ const TMP_FWD = new THREE.Vector3();
 const TMP_UP = new THREE.Vector3();
 const TMP_MAT4 = new THREE.Matrix4();
 
-function createBoneMaterial(primaryHex, accentHex, uEnergy) {
+interface JointMeta {
+  vis: number;
+  locked: number;
+}
+
+interface JointTrail {
+  jointIdx: number;
+  positions: Float32Array;
+  posAttr: THREE.BufferAttribute;
+  history: number[];
+  geo: THREE.BufferGeometry;
+  line: THREE.Line;
+}
+
+function createBoneMaterial(
+  primaryHex: number,
+  accentHex: number,
+  uEnergy: ReturnType<typeof uniform<number>>
+): THREE.MeshStandardNodeMaterial {
   const mat = new THREE.MeshStandardNodeMaterial({
     roughness: 0.2,
     metalness: 0.35,
@@ -71,7 +97,7 @@ function createBoneMaterial(primaryHex, accentHex, uEnergy) {
   return mat;
 }
 
-function createJointMaterial(primaryHex) {
+function createJointMaterial(primaryHex: number): THREE.MeshStandardNodeMaterial {
   const mat = new THREE.MeshStandardNodeMaterial({
     roughness: 0.14,
     metalness: 0.2,
@@ -87,7 +113,7 @@ function createJointMaterial(primaryHex) {
   return mat;
 }
 
-function createHaloMaterial(primaryHex) {
+function createHaloMaterial(primaryHex: number): THREE.MeshBasicNodeMaterial {
   const mat = new THREE.MeshBasicNodeMaterial({
     transparent: true,
     side: THREE.DoubleSide,
@@ -102,7 +128,29 @@ function createHaloMaterial(primaryHex) {
 }
 
 class SingleSkeletonRig {
-  constructor(palette, connections) {
+  readonly palette: SkeletonPalette;
+  readonly connections: readonly BoneConnection[];
+  readonly group: THREE.Group;
+  readonly uEnergy: ReturnType<typeof uniform<number>>;
+  readonly boneMat: THREE.MeshStandardNodeMaterial;
+  readonly jointMat: THREE.MeshStandardNodeMaterial;
+  readonly inferredJointMat: THREE.MeshStandardNodeMaterial;
+  readonly currPos: THREE.Vector3[];
+  readonly targetPos: THREE.Vector3[];
+  readonly targetVel: THREE.Vector3[];
+  readonly jointMeta: JointMeta[];
+  initialized: boolean;
+  lastUpdateMs: number;
+  readonly latestTorso: THREE.Vector3;
+  latestMinY: number;
+  peakSpeed: number;
+  readonly joints: THREE.Mesh[];
+  readonly bones: THREE.Mesh[];
+  readonly headRig: THREE.Group;
+  readonly floorHalo: THREE.Group;
+  readonly trails: JointTrail[];
+
+  constructor(palette: SkeletonPalette, connections: readonly BoneConnection[]) {
     this.palette = palette;
     this.connections = connections;
     this.group = new THREE.Group();
@@ -175,8 +223,9 @@ class SingleSkeletonRig {
     // Motion trails
     this.trails = TRAIL_JOINTS.map((jointIdx) => {
       const positions = new Float32Array(TRAIL_LENGTH * 3);
+      const posAttr = new THREE.BufferAttribute(positions, 3);
       const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      geo.setAttribute('position', posAttr);
       geo.setDrawRange(0, 0);
       const mat = new THREE.LineBasicNodeMaterial({
         color: palette.primary,
@@ -188,18 +237,18 @@ class SingleSkeletonRig {
       const line = new THREE.Line(geo, mat);
       line.frustumCulled = false;
       this.group.add(line);
-      return { jointIdx, positions, history: [], geo, line };
+      return { jointIdx, positions, posAttr, history: [], geo, line };
     });
   }
 
-  clearTrails() {
+  clearTrails(): void {
     for (const tr of this.trails) {
       tr.history.length = 0;
       tr.geo.setDrawRange(0, 0);
     }
   }
 
-  ingestSensorFrame(skelData) {
+  ingestSensorFrame(skelData: SkeletonData): void {
     const joints = skelData.joints;
     if (!joints || joints.length < 33) return;
 
@@ -227,7 +276,7 @@ class SingleSkeletonRig {
   /**
    * Runs every display frame (60-120Hz) for ultra-fluid gaming interpolation + micro-prediction!
    */
-  step(dt, showTrails) {
+  step(dt: number, showTrails: boolean): void {
     if (!this.group.visible || !this.initialized) return;
 
     // Clamped velocity lead (up to 14ms) compensates for sensor/transport latency without overshoot
@@ -340,13 +389,13 @@ class SingleSkeletonRig {
         for (let k = 0; k < n; k++) {
           tr.positions[k] = tr.history[k];
         }
-        tr.geo.attributes.position.needsUpdate = true;
+        tr.posAttr.needsUpdate = true;
         tr.geo.setDrawRange(0, n / 3);
       }
     }
   }
 
-  hide() {
+  hide(): void {
     if (this.group.visible) {
       this.group.visible = false;
       this.initialized = false;
@@ -356,7 +405,11 @@ class SingleSkeletonRig {
 }
 
 export class SkeletonRigManager {
-  constructor(connections = DEFAULT_CONNECTIONS) {
+  readonly group: THREE.Group;
+  readonly rigs: SingleSkeletonRig[];
+  showTrails: boolean;
+
+  constructor(connections: readonly BoneConnection[] = DEFAULT_CONNECTIONS) {
     this.group = new THREE.Group();
     this.rigs = SKELETON_PALETTES.map((pal) => {
       const rig = new SingleSkeletonRig(pal, connections);
@@ -366,8 +419,8 @@ export class SkeletonRigManager {
     this.showTrails = true;
   }
 
-  ingest(skeletons) {
-    const activeSlots = new Set();
+  ingest(skeletons: SkeletonData[]): void {
+    const activeSlots = new Set<number>();
     for (const skel of skeletons) {
       const slot = skel.color_idx % this.rigs.length;
       if (activeSlots.has(slot)) continue;
@@ -382,13 +435,13 @@ export class SkeletonRigManager {
     }
   }
 
-  step(dt) {
+  step(dt: number): void {
     for (const rig of this.rigs) {
       rig.step(dt, this.showTrails);
     }
   }
 
-  setShowTrails(enabled) {
+  setShowTrails(enabled: boolean): void {
     this.showTrails = enabled;
     if (!enabled) {
       for (const rig of this.rigs) rig.clearTrails();
