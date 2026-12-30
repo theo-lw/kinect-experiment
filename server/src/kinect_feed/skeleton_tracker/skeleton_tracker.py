@@ -12,7 +12,6 @@ from __future__ import annotations
 import math
 import struct
 import time
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -21,106 +20,110 @@ import mediapipe as mp
 import numpy as np
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision
+from mediapipe.tasks.python.vision.pose_landmarker import PoseLandmarker
 
-from .kinect_driver import CameraIntrinsics, FRAME_HEIGHT, FRAME_WIDTH, KinectFrame
-
-SKELETON_CONNECTIONS: List[Tuple[int, int]] = [
-    # Face / Head
-    (0, 1), (1, 2), (2, 3), (3, 7),
-    (0, 4), (4, 5), (5, 6), (6, 8),
-    (9, 10),
-    # Torso
-    (11, 12), (11, 23), (12, 24), (23, 24),
-    # Left arm
-    (11, 13), (13, 15), (15, 17), (15, 19), (15, 21), (17, 19),
-    # Right arm
-    (12, 14), (14, 16), (16, 18), (16, 20), (16, 22), (18, 20),
-    # Left leg
-    (23, 25), (25, 27), (27, 29), (27, 31), (29, 31),
-    # Right leg
-    (24, 26), (26, 28), (28, 30), (28, 32), (30, 32),
-]
-
-TORSO_INDICES = (11, 12, 23, 24)
-EXTREMITY_INDICES = (15, 16, 27, 28, 0)  # wrists, ankles, head
-MIN_DEPTH_MM = 400
-MAX_DEPTH_MM = 4400
-BACKGROUND_THRESHOLD_MM = 120.0
-
-
-class AdaptiveLowPassFilter:
-    """Speed-adaptive low-pass filter (1-Euro algorithm): crisp zero-lag fast motion + rock-steady stillness."""
-
-    def __init__(
-        self,
-        min_cutoff_hz: float = 2.4,
-        speed_coefficient: float = 0.45,
-        derivative_cutoff_hz: float = 1.5,
-    ) -> None:
-        self.min_cutoff_hz = min_cutoff_hz
-        self.speed_coefficient = speed_coefficient
-        self.derivative_cutoff_hz = derivative_cutoff_hz
-        self._prev_value: Optional[float] = None
-        self._prev_velocity: float = 0.0
-        self._prev_timestamp: Optional[float] = None
-
-    @staticmethod
-    def _smoothing_factor(cutoff_hz: float, dt_sec: float) -> float:
-        time_constant = 1.0 / (2.0 * math.pi * cutoff_hz)
-        return 1.0 / (1.0 + time_constant / max(dt_sec, 1e-4))
-
-    def filter(self, value: float, timestamp: float) -> Tuple[float, float]:
-        if self._prev_value is None or self._prev_timestamp is None:
-            self._prev_value = value
-            self._prev_velocity = 0.0
-            self._prev_timestamp = timestamp
-            return value, 0.0
-
-        dt_sec = max(1e-3, min(0.25, timestamp - self._prev_timestamp))
-        raw_velocity = (value - self._prev_value) / dt_sec
-        derivative_alpha = self._smoothing_factor(self.derivative_cutoff_hz, dt_sec)
-        smoothed_velocity = derivative_alpha * raw_velocity + (1.0 - derivative_alpha) * self._prev_velocity
-
-        adaptive_cutoff_hz = self.min_cutoff_hz + self.speed_coefficient * abs(smoothed_velocity)
-        value_alpha = self._smoothing_factor(adaptive_cutoff_hz, dt_sec)
-        smoothed_value = value_alpha * value + (1.0 - value_alpha) * self._prev_value
-
-        self._prev_value = smoothed_value
-        self._prev_velocity = smoothed_velocity
-        self._prev_timestamp = timestamp
-        return smoothed_value, smoothed_velocity
-
-
-@dataclass
-class TrackedPersonState:
-    track_id: int
-    color_index: int
-    last_seen_time: float
-    last_centroid: np.ndarray
-    joint_filters: List[Tuple[AdaptiveLowPassFilter, AdaptiveLowPassFilter, AdaptiveLowPassFilter]] = field(
-        default_factory=list
-    )
-
-    def __post_init__(self) -> None:
-        if not self.joint_filters:
-            # High speed_coefficient (0.45) = ultra-snappy gaming response when punching/dodging!
-            self.joint_filters = [
-                (
-                    AdaptiveLowPassFilter(2.4, 0.45),
-                    AdaptiveLowPassFilter(2.4, 0.45),
-                    AdaptiveLowPassFilter(1.9, 0.30),
-                )
-                for _ in range(33)
-            ]
+from ..kinect_driver import CameraIntrinsics, FRAME_HEIGHT, FRAME_WIDTH, KinectFrame
+from .constants import (
+    BACKGROUND_CAPTURE_FRAME_COUNT,
+    BACKGROUND_THRESHOLD_MM,
+    BILATERAL_DIAMETER,
+    BILATERAL_SIGMA_COLOR,
+    BILATERAL_SIGMA_SPACE,
+    DEFAULT_DEPTH_SAMPLE_RADIUS_PX,
+    DEFAULT_MAX_POSES,
+    DEFAULT_POINT_CLOUD_STRIDE,
+    DEPTH_SAMPLE_PERCENTILE,
+    DISPARITY_MAX_VALUE,
+    DISPARITY_MIN_VALUE,
+    DISPARITY_SCALE,
+    ESTIMATED_DEPTH_BLEND_WEIGHT,
+    EXTREMITY_INDICES,
+    EXTREMITY_MIN_VISIBILITY,
+    FALLBACK_TORSO_DEPTH_M,
+    FILL_LIGHT_DIRECTION,
+    IR_POINT_COLOR_SCALE_RGB,
+    IR_POINT_MIN_INTENSITY,
+    KEY_LIGHT_DIRECTION,
+    MAX_DEPTH_M,
+    MAX_DEPTH_MM,
+    MAX_JOINT_DEPTH_OFFSET_FROM_TORSO_M,
+    MAX_JOINT_VELOCITY_MPS,
+    MAX_PEAK_SPEED_MPS,
+    MAX_POINT_CLOUD_STRIDE,
+    MIN_DEPTH_M,
+    MIN_DEPTH_MM,
+    MIN_POINT_CLOUD_STRIDE,
+    MIN_POSE_DETECTION_CONFIDENCE,
+    MIN_POSE_PRESENCE_CONFIDENCE,
+    MIN_TRACKING_CONFIDENCE,
+    MIN_VALID_DEPTH_SAMPLES,
+    MM_TO_METERS,
+    MODEL_QUALITY_FULL,
+    MODEL_QUALITY_LITE,
+    MORPH_KERNEL_SIZE,
+    NUM_LANDMARKS,
+    POINT_CLOUD_ALIGNMENT_BYTES,
+    POINT_CLOUD_HEADER_FMT,
+    POINT_CLOUD_MAGIC,
+    POINT_COORD_MM_LIMIT,
+    POSITION_ROUND_DECIMALS,
+    PREVIEW_BONE_THICKNESS_PX,
+    PREVIEW_HEADER_FMT,
+    PREVIEW_INFERRED_JOINT_BGR,
+    PREVIEW_INVALID_DEPTH_BGR,
+    PREVIEW_JOINT_RADIUS_PX,
+    PREVIEW_JPEG_QUALITY,
+    PREVIEW_LOCKED_JOINT_BGR,
+    PREVIEW_MAGIC,
+    PREVIEW_MIN_VISIBILITY,
+    PREVIEW_MODE_DEPTH,
+    PREVIEW_MODE_OFF,
+    PREVIEW_MODE_RELIEF,
+    PREVIEW_MODE_RGB,
+    PREVIEW_SKELETON_PALETTE_BGR,
+    PROXIMITY_BASE_WEIGHT,
+    PROXIMITY_DEPTH_WEIGHT,
+    RELIEF_HEIGHT,
+    RELIEF_SIZE,
+    RELIEF_WIDTH,
+    SENSOR_DEPTH_BLEND_WEIGHT,
+    SHADING_AMBIENT_WEIGHT,
+    SHADING_FILL_LIGHT_WEIGHT,
+    SHADING_KEY_LIGHT_WEIGHT,
+    SILHOUETTE_DISPARITY_THRESHOLD,
+    SKELETON_CONNECTIONS,
+    SOBEL_GRADIENT_SCALE,
+    SOBEL_KERNEL_SIZE,
+    SUMMARY_ROUND_DECIMALS,
+    SURFACE_NORMAL_EPSILON,
+    SURFACE_NORMAL_Z,
+    TORSO_CENTER_DEPTH_RADIUS_PX,
+    TORSO_INDICES,
+    TORSO_JOINT_DEPTH_RADIUS_PX,
+    TORSO_ROUND_DECIMALS,
+    TRACK_COLOR_SLOTS,
+    TRACK_MAX_MATCH_DISTANCE_M,
+    TRACK_STALE_TIMEOUT_SEC,
+    TRACKING_MODE_IR_DEPTH,
+    TRACKING_MODE_RGB_DEPTH,
+    VELOCITY_ROUND_DECIMALS,
+    VISIBILITY_ROUND_DECIMALS,
+)
+from .tracked_person_state import TrackedPersonState
 
 
 class KinectSkeletonTracker:
-    def __init__(self, lite_model_path: Path, full_model_path: Optional[Path] = None, max_poses: int = 4) -> None:
+    def __init__(
+        self,
+        lite_model_path: Path,
+        full_model_path: Optional[Path] = None,
+        max_poses: int = DEFAULT_MAX_POSES,
+    ) -> None:
         self.lite_model_path = lite_model_path
         self.full_model_path = full_model_path
         self.max_poses = max_poses
-        self.model_quality = "lite"  # "lite" (~8ms gaming!) or "full" (~13ms)
-        self.tracking_mode = "ir_depth"  # "ir_depth" (DEFAULT dark-room!) or "rgb_depth"
+        self.model_quality = MODEL_QUALITY_LITE  # "lite" (~8ms gaming!) or "full" (~13ms)
+        self.tracking_mode = TRACKING_MODE_IR_DEPTH  # "ir_depth" (DEFAULT dark-room!) or "rgb_depth"
 
         self._landmarker = self._create_landmarker(lite_model_path)
         self._last_timestamp_ms: int = 0
@@ -128,7 +131,7 @@ class KinectSkeletonTracker:
         self._next_track_id: int = 1
 
         # Cached kernels & grids
-        self._morph_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+        self._morph_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, MORPH_KERNEL_SIZE)
         self._grid_cache: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
 
         # Optional 3D Room Background Subtraction state
@@ -140,7 +143,7 @@ class KinectSkeletonTracker:
         # Last computed 320x240 dark-room IR depth relief image (reused for PiP preview at zero extra cost!)
         self.last_relief_rgb: Optional[np.ndarray] = None
 
-    def _create_landmarker(self, model_path: Path) -> vision.PoseLandmarker:
+    def _create_landmarker(self, model_path: Path) -> PoseLandmarker:
         if not model_path.exists():
             raise FileNotFoundError(f"Pose model not found at {model_path}")
         base_options = mp_python.BaseOptions(model_asset_path=str(model_path))
@@ -148,24 +151,26 @@ class KinectSkeletonTracker:
             base_options=base_options,
             running_mode=vision.RunningMode.VIDEO,
             num_poses=self.max_poses,
-            min_pose_detection_confidence=0.36,
-            min_pose_presence_confidence=0.36,
-            min_tracking_confidence=0.36,
+            min_pose_detection_confidence=MIN_POSE_DETECTION_CONFIDENCE,
+            min_pose_presence_confidence=MIN_POSE_PRESENCE_CONFIDENCE,
+            min_tracking_confidence=MIN_TRACKING_CONFIDENCE,
             output_segmentation_masks=False,
         )
-        return vision.PoseLandmarker.create_from_options(options)
+        return PoseLandmarker.create_from_options(options)
 
     def set_model_quality(self, quality: str) -> None:
         if quality == self.model_quality:
             return
         target_model_path = (
             self.full_model_path
-            if (quality == "full" and self.full_model_path and self.full_model_path.exists())
+            if (quality == MODEL_QUALITY_FULL and self.full_model_path and self.full_model_path.exists())
             else self.lite_model_path
         )
         previous_landmarker = self._landmarker
         self._landmarker = self._create_landmarker(target_model_path)
-        self.model_quality = "full" if target_model_path == self.full_model_path else "lite"
+        self.model_quality = (
+            MODEL_QUALITY_FULL if target_model_path == self.full_model_path else MODEL_QUALITY_LITE
+        )
         try:
             previous_landmarker.close()
         except Exception:
@@ -188,7 +193,7 @@ class KinectSkeletonTracker:
         if not self._is_capturing_background:
             return
         self._background_capture_frames.append(depth_mm.astype(np.float32))
-        if len(self._background_capture_frames) >= 8:
+        if len(self._background_capture_frames) >= BACKGROUND_CAPTURE_FRAME_COUNT:
             depth_stack = np.stack(self._background_capture_frames, axis=0)
             # Median of valid (>0) readings per pixel
             valid_depth_mask = (depth_stack >= MIN_DEPTH_MM) & (depth_stack <= MAX_DEPTH_MM)
@@ -222,9 +227,9 @@ class KinectSkeletonTracker:
         100% from the Kinect's 830nm IR depth map in < 2.8ms. Works in pitch-black darkness!
         """
         foreground_mask = self._compute_foreground_mask(depth_mm)
-        depth_small_mm = cv2.resize(depth_mm, (320, 240), interpolation=cv2.INTER_NEAREST)
+        depth_small_mm = cv2.resize(depth_mm, RELIEF_SIZE, interpolation=cv2.INTER_NEAREST)
         foreground_small_mask = (
-            cv2.resize(foreground_mask.astype(np.uint8), (320, 240), interpolation=cv2.INTER_NEAREST) > 0
+            cv2.resize(foreground_mask.astype(np.uint8), RELIEF_SIZE, interpolation=cv2.INTER_NEAREST) > 0
         )
 
         # Inverse-depth (disparity) mapping: gives finest detail on foreground humans (0.5m-3.0m)
@@ -234,37 +239,55 @@ class KinectSkeletonTracker:
             1.0 / MIN_DEPTH_MM - 1.0 / MAX_DEPTH_MM
         )
         disparity_u8[foreground_small_mask] = np.clip(
-            22.0 + normalized_disparity[foreground_small_mask] * 233.0, 22, 255
+            DISPARITY_MIN_VALUE + normalized_disparity[foreground_small_mask] * DISPARITY_SCALE,
+            DISPARITY_MIN_VALUE,
+            DISPARITY_MAX_VALUE,
         ).astype(np.uint8)
 
         # Fill IR shadow holes on hair/clothing/edges without shrinking body silhouette
         hole_filled_disparity = cv2.morphologyEx(disparity_u8, cv2.MORPH_CLOSE, self._morph_kernel)
 
         # Hardware-accelerated uint8 bilateral filter erases disparity quantization while preserving crisp limbs
-        smoothed_disparity = cv2.bilateralFilter(hole_filled_disparity, d=7, sigmaColor=24, sigmaSpace=7)
+        smoothed_disparity = cv2.bilateralFilter(
+            hole_filled_disparity,
+            d=BILATERAL_DIAMETER,
+            sigmaColor=BILATERAL_SIGMA_COLOR,
+            sigmaSpace=BILATERAL_SIGMA_SPACE,
+        )
 
-        smoothed_norm = smoothed_disparity.astype(np.float32) * (1.0 / 255.0)
-        grad_x = cv2.Sobel(smoothed_norm, cv2.CV_32F, 1, 0, ksize=3) * 1.45
-        grad_y = cv2.Sobel(smoothed_norm, cv2.CV_32F, 0, 1, ksize=3) * 1.45
-        normal_z = np.full_like(grad_x, 0.34)
-        inv_normal_len = 1.0 / np.sqrt(grad_x * grad_x + grad_y * grad_y + normal_z * normal_z + 1e-6)
+        smoothed_norm = smoothed_disparity.astype(np.float32) * (1.0 / float(DISPARITY_MAX_VALUE))
+        grad_x = cv2.Sobel(smoothed_norm, cv2.CV_32F, 1, 0, ksize=SOBEL_KERNEL_SIZE) * SOBEL_GRADIENT_SCALE
+        grad_y = cv2.Sobel(smoothed_norm, cv2.CV_32F, 0, 1, ksize=SOBEL_KERNEL_SIZE) * SOBEL_GRADIENT_SCALE
+        normal_z = np.full_like(grad_x, SURFACE_NORMAL_Z)
+        inv_normal_len = 1.0 / np.sqrt(grad_x * grad_x + grad_y * grad_y + normal_z * normal_z + SURFACE_NORMAL_EPSILON)
         normal_x = -grad_x * inv_normal_len
         normal_y = -grad_y * inv_normal_len
         normal_z = normal_z * inv_normal_len
 
         # Dual virtual studio lights + proximity boost
-        key_light = np.clip(normal_x * 0.28 + normal_y * (-0.36) + normal_z * 0.89, 0.0, 1.0)
-        fill_light = np.clip(normal_x * (-0.42) + normal_y * 0.16 + normal_z * 0.89, 0.0, 1.0)
-        silhouette_mask = (hole_filled_disparity > 12).astype(np.float32)
+        key_x, key_y, key_z = KEY_LIGHT_DIRECTION
+        fill_x, fill_y, fill_z = FILL_LIGHT_DIRECTION
+        key_light = np.clip(normal_x * key_x + normal_y * key_y + normal_z * key_z, 0.0, 1.0)
+        fill_light = np.clip(normal_x * fill_x + normal_y * fill_y + normal_z * fill_z, 0.0, 1.0)
+        silhouette_mask = (hole_filled_disparity > SILHOUETTE_DISPARITY_THRESHOLD).astype(np.float32)
 
-        shaded_intensity = (0.28 + 0.52 * key_light + 0.20 * fill_light) * (0.38 + 0.62 * smoothed_norm) * silhouette_mask
-        relief_gray = np.clip(shaded_intensity * 255.0, 0, 255).astype(np.uint8)
+        shaded_intensity = (
+            (SHADING_AMBIENT_WEIGHT + SHADING_KEY_LIGHT_WEIGHT * key_light + SHADING_FILL_LIGHT_WEIGHT * fill_light)
+            * (PROXIMITY_BASE_WEIGHT + PROXIMITY_DEPTH_WEIGHT * smoothed_norm)
+            * silhouette_mask
+        )
+        relief_gray = np.clip(shaded_intensity * float(DISPARITY_MAX_VALUE), 0, DISPARITY_MAX_VALUE).astype(np.uint8)
         relief_rgb = np.stack([relief_gray, relief_gray, relief_gray], axis=-1)
         self.last_relief_rgb = relief_rgb
         return relief_rgb
 
     @staticmethod
-    def _sample_depth_m(depth_mm: np.ndarray, pixel_x: float, pixel_y: float, radius: int = 6) -> Optional[float]:
+    def _sample_depth_m(
+        depth_mm: np.ndarray,
+        pixel_x: float,
+        pixel_y: float,
+        radius: int = DEFAULT_DEPTH_SAMPLE_RADIUS_PX,
+    ) -> Optional[float]:
         center_x = int(round(pixel_x))
         center_y = int(round(pixel_y))
         if center_x < 0 or center_x >= FRAME_WIDTH or center_y < 0 or center_y >= FRAME_HEIGHT:
@@ -277,26 +300,33 @@ class KinectSkeletonTracker:
 
         depth_patch = depth_mm[row_start:row_end, col_start:col_end]
         valid_depths_mm = depth_patch[(depth_patch >= MIN_DEPTH_MM) & (depth_patch <= MAX_DEPTH_MM)]
-        if valid_depths_mm.size < 3:
+        if valid_depths_mm.size < MIN_VALID_DEPTH_SAMPLES:
             return None
-        # 28th percentile picks foreground limb over background wall bleed
-        return float(np.percentile(valid_depths_mm, 28)) * 0.001
+        # Low percentile picks foreground limb over background wall bleed
+        return float(np.percentile(valid_depths_mm, DEPTH_SAMPLE_PERCENTILE)) * MM_TO_METERS
 
     @staticmethod
-    def _unproject(pixel_x: float, pixel_y: float, depth_m: float, intrinsics: CameraIntrinsics) -> Tuple[float, float, float]:
+    def _unproject(
+        pixel_x: float,
+        pixel_y: float,
+        depth_m: float,
+        intrinsics: CameraIntrinsics,
+    ) -> Tuple[float, float, float]:
         x_m = -((pixel_x - intrinsics.cx) * depth_m / intrinsics.fx)
         y_m = -((pixel_y - intrinsics.cy) * depth_m / intrinsics.fy)
         return x_m, y_m, depth_m
 
     def _match_track(self, centroid: np.ndarray, now: float, matched_track_ids: set[int]) -> TrackedPersonState:
         stale_track_ids = [
-            track_id for track_id, track_state in self._tracks.items() if now - track_state.last_seen_time > 1.2
+            track_id
+            for track_id, track_state in self._tracks.items()
+            if now - track_state.last_seen_time > TRACK_STALE_TIMEOUT_SEC
         ]
         for track_id in stale_track_ids:
             del self._tracks[track_id]
 
         best_track_id = None
-        best_distance_m = 0.90
+        best_distance_m = TRACK_MAX_MATCH_DISTANCE_M
         for track_id, track_state in self._tracks.items():
             if track_id in matched_track_ids:
                 continue
@@ -315,7 +345,7 @@ class KinectSkeletonTracker:
         self._next_track_id += 1
         track_state = TrackedPersonState(
             track_id=new_track_id,
-            color_index=(new_track_id - 1) % 4,
+            color_index=(new_track_id - 1) % TRACK_COLOR_SLOTS,
             last_seen_time=now,
             last_centroid=centroid,
         )
@@ -326,8 +356,8 @@ class KinectSkeletonTracker:
         self._update_background_capture(frame.depth_mm)
 
         # Choose input image: DEFAULT is 100% IR Depth Relief (zero-light dark room!)
-        if self.tracking_mode == "rgb_depth" and frame.rgb is not None:
-            input_rgb = cv2.resize(frame.rgb, (320, 240), interpolation=cv2.INTER_AREA)
+        if self.tracking_mode == TRACKING_MODE_RGB_DEPTH and frame.rgb is not None:
+            input_rgb = cv2.resize(frame.rgb, RELIEF_SIZE, interpolation=cv2.INTER_AREA)
         else:
             input_rgb = self.build_darkroom_relief(frame.depth_mm)
 
@@ -362,18 +392,28 @@ class KinectSkeletonTracker:
                 pixel_y = landmark.y * FRAME_HEIGHT
                 torso_pixel_xs.append(pixel_x)
                 torso_pixel_ys.append(pixel_y)
-                sampled_depth_m = self._sample_depth_m(frame.depth_mm, pixel_x, pixel_y, radius=9)
+                sampled_depth_m = self._sample_depth_m(
+                    frame.depth_mm,
+                    pixel_x,
+                    pixel_y,
+                    radius=TORSO_JOINT_DEPTH_RADIUS_PX,
+                )
                 if sampled_depth_m is not None:
                     torso_depths.append(sampled_depth_m)
 
             if torso_pixel_xs:
                 torso_center_x = sum(torso_pixel_xs) / len(torso_pixel_xs)
                 torso_center_y = sum(torso_pixel_ys) / len(torso_pixel_ys)
-                center_depth_m = self._sample_depth_m(frame.depth_mm, torso_center_x, torso_center_y, radius=14)
+                center_depth_m = self._sample_depth_m(
+                    frame.depth_mm,
+                    torso_center_x,
+                    torso_center_y,
+                    radius=TORSO_CENTER_DEPTH_RADIUS_PX,
+                )
                 if center_depth_m is not None:
                     torso_depths.extend([center_depth_m, center_depth_m])
 
-            torso_depth_m = float(np.median(torso_depths)) if torso_depths else 2.0
+            torso_depth_m = float(np.median(torso_depths)) if torso_depths else FALLBACK_TORSO_DEPTH_M
             torso_world_z = (
                 float(np.mean([world_landmarks[joint_idx].z for joint_idx in TORSO_INDICES]))
                 if world_landmarks is not None
@@ -388,18 +428,29 @@ class KinectSkeletonTracker:
                 pixel_x = landmark.x * FRAME_WIDTH
                 pixel_y = landmark.y * FRAME_HEIGHT
                 visibility = float(getattr(landmark, "visibility", 1.0) or 0.0)
-                sensor_depth_m = self._sample_depth_m(frame.depth_mm, pixel_x, pixel_y, radius=6)
+                sensor_depth_m = self._sample_depth_m(
+                    frame.depth_mm,
+                    pixel_x,
+                    pixel_y,
+                    radius=DEFAULT_DEPTH_SAMPLE_RADIUS_PX,
+                )
 
                 relative_world_z = (
                     float(world_landmarks[joint_idx].z) - torso_world_z
                     if world_landmarks is not None
                     else 0.0
                 )
-                estimated_depth_m = max(0.4, min(4.4, torso_depth_m + relative_world_z))
+                estimated_depth_m = max(MIN_DEPTH_M, min(MAX_DEPTH_M, torso_depth_m + relative_world_z))
 
-                if sensor_depth_m is not None and abs(sensor_depth_m - torso_depth_m) < 1.0:
+                if (
+                    sensor_depth_m is not None
+                    and abs(sensor_depth_m - torso_depth_m) < MAX_JOINT_DEPTH_OFFSET_FROM_TORSO_M
+                ):
                     # 92% true Kinect IR hardware depth + 8% anatomical Z stabilization
-                    depth_m = 0.92 * sensor_depth_m + 0.08 * estimated_depth_m
+                    depth_m = (
+                        SENSOR_DEPTH_BLEND_WEIGHT * sensor_depth_m
+                        + ESTIMATED_DEPTH_BLEND_WEIGHT * estimated_depth_m
+                    )
                     is_depth_locked = 1
                     depth_locked_count += 1
                 else:
@@ -422,19 +473,19 @@ class KinectSkeletonTracker:
                 smooth_y, vel_y = filter_y.filter(y_m, now)
                 smooth_z, vel_z = filter_z.filter(z_m, now)
                 speed = math.sqrt(vel_x * vel_x + vel_y * vel_y + vel_z * vel_z)
-                if joint_idx in EXTREMITY_INDICES and visibility > 0.4:
-                    peak_speed = max(peak_speed, min(speed, 12.0))
+                if joint_idx in EXTREMITY_INDICES and visibility > EXTREMITY_MIN_VISIBILITY:
+                    peak_speed = max(peak_speed, min(speed, MAX_PEAK_SPEED_MPS))
                 smoothed_joints.append([
-                    round(smooth_x, 4),
-                    round(smooth_y, 4),
-                    round(smooth_z, 4),
-                    round(visibility, 3),
+                    round(smooth_x, POSITION_ROUND_DECIMALS),
+                    round(smooth_y, POSITION_ROUND_DECIMALS),
+                    round(smooth_z, POSITION_ROUND_DECIMALS),
+                    round(visibility, VISIBILITY_ROUND_DECIMALS),
                     is_depth_locked,
-                    round(norm_x, 4),
-                    round(norm_y, 4),
-                    round(max(-8.0, min(8.0, vel_x)), 3),
-                    round(max(-8.0, min(8.0, vel_y)), 3),
-                    round(max(-8.0, min(8.0, vel_z)), 3),
+                    round(norm_x, POSITION_ROUND_DECIMALS),
+                    round(norm_y, POSITION_ROUND_DECIMALS),
+                    round(max(-MAX_JOINT_VELOCITY_MPS, min(MAX_JOINT_VELOCITY_MPS, vel_x)), VELOCITY_ROUND_DECIMALS),
+                    round(max(-MAX_JOINT_VELOCITY_MPS, min(MAX_JOINT_VELOCITY_MPS, vel_y)), VELOCITY_ROUND_DECIMALS),
+                    round(max(-MAX_JOINT_VELOCITY_MPS, min(MAX_JOINT_VELOCITY_MPS, vel_z)), VELOCITY_ROUND_DECIMALS),
                 ])
 
             torso_xyz = np.mean([smoothed_joints[joint_idx][:3] for joint_idx in TORSO_INDICES], axis=0)
@@ -443,10 +494,14 @@ class KinectSkeletonTracker:
             skeletons_out.append({
                 "id": track_state.track_id,
                 "color_idx": track_state.color_index,
-                "depth_lock_ratio": round(depth_locked_count / 33.0, 2),
-                "peak_speed": round(peak_speed, 2),
-                "torso": [round(float(torso_xyz[0]), 3), round(float(torso_xyz[1]), 3), round(float(torso_xyz[2]), 3)],
-                "min_y": round(float(min_y), 3),
+                "depth_lock_ratio": round(depth_locked_count / float(NUM_LANDMARKS), SUMMARY_ROUND_DECIMALS),
+                "peak_speed": round(peak_speed, SUMMARY_ROUND_DECIMALS),
+                "torso": [
+                    round(float(torso_xyz[0]), TORSO_ROUND_DECIMALS),
+                    round(float(torso_xyz[1]), TORSO_ROUND_DECIMALS),
+                    round(float(torso_xyz[2]), TORSO_ROUND_DECIMALS),
+                ],
+                "min_y": round(float(min_y), TORSO_ROUND_DECIMALS),
                 "joints": smoothed_joints,
             })
 
@@ -456,7 +511,7 @@ class KinectSkeletonTracker:
         self,
         frame: KinectFrame,
         intrinsics: CameraIntrinsics,
-        stride: int = 4,
+        stride: int = DEFAULT_POINT_CLOUD_STRIDE,
         apply_background_mask: bool = True,
     ) -> bytes:
         """
@@ -464,7 +519,7 @@ class KinectSkeletonTracker:
         Header (16 bytes): magic 'KPC1', uint32 count, float32 pitch_rad, float32 roll_rad
         Payload: int16[count*3] (mm, padded to 4B) + uint8[count*3] (RGB or IR intensity)
         """
-        stride = max(2, min(8, int(stride)))
+        stride = max(MIN_POINT_CLOUD_STRIDE, min(MAX_POINT_CLOUD_STRIDE, int(stride)))
         if stride not in self._grid_cache:
             pixel_ys = np.arange(0, FRAME_HEIGHT, stride, dtype=np.float32)
             pixel_xs = np.arange(0, FRAME_WIDTH, stride, dtype=np.float32)
@@ -482,7 +537,13 @@ class KinectSkeletonTracker:
         depth_values_mm = subsampled_depth_mm[valid_mask].astype(np.float32)
         point_count = int(depth_values_mm.size)
 
-        header = struct.pack("<4sIff", b"KPC1", point_count, float(frame.pitch_rad), float(frame.roll_rad))
+        header = struct.pack(
+            POINT_CLOUD_HEADER_FMT,
+            POINT_CLOUD_MAGIC,
+            point_count,
+            float(frame.pitch_rad),
+            float(frame.roll_rad),
+        )
         if point_count == 0:
             return header
 
@@ -492,53 +553,57 @@ class KinectSkeletonTracker:
         y_mm = -((pixel_y - intrinsics.cy) * depth_values_mm / intrinsics.fy)
 
         points_mm = np.empty((point_count, 3), dtype=np.int16)
-        points_mm[:, 0] = np.clip(x_mm, -32000, 32000).astype(np.int16)
-        points_mm[:, 1] = np.clip(y_mm, -32000, 32000).astype(np.int16)
-        points_mm[:, 2] = np.clip(depth_values_mm, 0, 32000).astype(np.int16)
+        points_mm[:, 0] = np.clip(x_mm, -POINT_COORD_MM_LIMIT, POINT_COORD_MM_LIMIT).astype(np.int16)
+        points_mm[:, 1] = np.clip(y_mm, -POINT_COORD_MM_LIMIT, POINT_COORD_MM_LIMIT).astype(np.int16)
+        points_mm[:, 2] = np.clip(depth_values_mm, 0, POINT_COORD_MM_LIMIT).astype(np.int16)
 
         points_bytes = points_mm.tobytes()
-        padding_bytes = b"\x00\x00" if (len(points_bytes) % 4) != 0 else b""
+        padding_bytes = b"\x00\x00" if (len(points_bytes) % POINT_CLOUD_ALIGNMENT_BYTES) != 0 else b""
 
         if frame.rgb is not None:
             rgb_bytes = np.ascontiguousarray(frame.rgb[::stride, ::stride][valid_mask], dtype=np.uint8).tobytes()
         else:
             # Synthesize clean IR depth shading per point when in pure Dark-Room IR mode
             normalized_depth = np.clip(
-                1.0 - (depth_values_mm - MIN_DEPTH_MM) / (MAX_DEPTH_MM - MIN_DEPTH_MM), 0.1, 1.0
+                1.0 - (depth_values_mm - MIN_DEPTH_MM) / (MAX_DEPTH_MM - MIN_DEPTH_MM),
+                IR_POINT_MIN_INTENSITY,
+                1.0,
             )
+            ir_r, ir_g, ir_b = IR_POINT_COLOR_SCALE_RGB
             ir_colors_rgb = np.empty((point_count, 3), dtype=np.uint8)
-            ir_colors_rgb[:, 0] = (normalized_depth * 80).astype(np.uint8)
-            ir_colors_rgb[:, 1] = (normalized_depth * 225).astype(np.uint8)
-            ir_colors_rgb[:, 2] = (normalized_depth * 255).astype(np.uint8)
+            ir_colors_rgb[:, 0] = (normalized_depth * ir_r).astype(np.uint8)
+            ir_colors_rgb[:, 1] = (normalized_depth * ir_g).astype(np.uint8)
+            ir_colors_rgb[:, 2] = (normalized_depth * ir_b).astype(np.uint8)
             rgb_bytes = ir_colors_rgb.tobytes()
 
         return header + points_bytes + padding_bytes + rgb_bytes
 
     def build_preview_packet(self, frame: KinectFrame, mode: str, skeletons: List[dict]) -> Optional[bytes]:
-        if mode == "off":
+        if mode == PREVIEW_MODE_OFF:
             return None
 
-        if mode == "relief":
+        if mode == PREVIEW_MODE_RELIEF:
             relief_rgb = (
                 self.last_relief_rgb if self.last_relief_rgb is not None else self.build_darkroom_relief(frame.depth_mm)
             )
             preview_bgr = cv2.cvtColor(relief_rgb, cv2.COLOR_RGB2BGR)
-        elif mode == "depth":
-            resized_depth_mm = cv2.resize(frame.depth_mm, (320, 240), interpolation=cv2.INTER_NEAREST).astype(
+        elif mode == PREVIEW_MODE_DEPTH:
+            resized_depth_mm = cv2.resize(frame.depth_mm, RELIEF_SIZE, interpolation=cv2.INTER_NEAREST).astype(
                 np.float32
             )
             valid_depth_mask = (resized_depth_mm >= MIN_DEPTH_MM) & (resized_depth_mm <= MAX_DEPTH_MM)
             normalized_depth_u8 = np.zeros_like(resized_depth_mm, dtype=np.uint8)
             normalized_depth_u8[valid_depth_mask] = np.clip(
-                255.0 * (1.0 - (resized_depth_mm[valid_depth_mask] - MIN_DEPTH_MM) / (MAX_DEPTH_MM - MIN_DEPTH_MM)),
+                float(DISPARITY_MAX_VALUE)
+                * (1.0 - (resized_depth_mm[valid_depth_mask] - MIN_DEPTH_MM) / (MAX_DEPTH_MM - MIN_DEPTH_MM)),
                 0,
-                255,
+                DISPARITY_MAX_VALUE,
             ).astype(np.uint8)
             preview_bgr = cv2.applyColorMap(normalized_depth_u8, cv2.COLORMAP_TURBO)
-            preview_bgr[~valid_depth_mask] = (10, 14, 22)
-        elif mode == "rgb" and frame.rgb is not None:
+            preview_bgr[~valid_depth_mask] = PREVIEW_INVALID_DEPTH_BGR
+        elif mode == PREVIEW_MODE_RGB and frame.rgb is not None:
             preview_bgr = cv2.resize(
-                cv2.cvtColor(frame.rgb, cv2.COLOR_RGB2BGR), (320, 240), interpolation=cv2.INTER_AREA
+                cv2.cvtColor(frame.rgb, cv2.COLOR_RGB2BGR), RELIEF_SIZE, interpolation=cv2.INTER_AREA
             )
         else:
             relief_rgb = (
@@ -546,34 +611,37 @@ class KinectSkeletonTracker:
             )
             preview_bgr = cv2.cvtColor(relief_rgb, cv2.COLOR_RGB2BGR)
 
-        palette_bgr = [
-            (255, 238, 0),   # cyan
-            (215, 70, 255),  # magenta
-            (120, 255, 70),  # emerald
-            (60, 195, 255),  # amber
-        ]
-
         for skeleton in skeletons:
-            skeleton_color = palette_bgr[skeleton["color_idx"] % len(palette_bgr)]
+            skeleton_color = PREVIEW_SKELETON_PALETTE_BGR[skeleton["color_idx"] % len(PREVIEW_SKELETON_PALETTE_BGR)]
             joints = skeleton["joints"]
-            projected_joints = [(int(joint[5] * 320), int(joint[6] * 240), joint[3], joint[4]) for joint in joints]
+            projected_joints = [
+                (int(joint[5] * RELIEF_WIDTH), int(joint[6] * RELIEF_HEIGHT), joint[3], joint[4])
+                for joint in joints
+            ]
             for start_idx, end_idx in SKELETON_CONNECTIONS:
-                if projected_joints[start_idx][2] > 0.32 and projected_joints[end_idx][2] > 0.32:
+                if (
+                    projected_joints[start_idx][2] > PREVIEW_MIN_VISIBILITY
+                    and projected_joints[end_idx][2] > PREVIEW_MIN_VISIBILITY
+                ):
                     cv2.line(
                         preview_bgr,
                         projected_joints[start_idx][:2],
                         projected_joints[end_idx][:2],
                         skeleton_color,
-                        2,
+                        PREVIEW_BONE_THICKNESS_PX,
                         cv2.LINE_AA,
                     )
             for pixel_x, pixel_y, visibility, is_depth_locked in projected_joints:
-                if visibility > 0.32:
-                    joint_color = (255, 255, 255) if is_depth_locked else (100, 140, 255)
-                    cv2.circle(preview_bgr, (pixel_x, pixel_y), 3, joint_color, -1, cv2.LINE_AA)
+                if visibility > PREVIEW_MIN_VISIBILITY:
+                    joint_color = PREVIEW_LOCKED_JOINT_BGR if is_depth_locked else PREVIEW_INFERRED_JOINT_BGR
+                    cv2.circle(preview_bgr, (pixel_x, pixel_y), PREVIEW_JOINT_RADIUS_PX, joint_color, -1, cv2.LINE_AA)
 
-        encoded_ok, jpeg_buffer = cv2.imencode(".jpg", preview_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+        encoded_ok, jpeg_buffer = cv2.imencode(
+            ".jpg",
+            preview_bgr,
+            [int(cv2.IMWRITE_JPEG_QUALITY), PREVIEW_JPEG_QUALITY],
+        )
         if not encoded_ok:
             return None
         jpeg_bytes = jpeg_buffer.tobytes()
-        return struct.pack("<4sI", b"KJPG", len(jpeg_bytes)) + jpeg_bytes
+        return struct.pack(PREVIEW_HEADER_FMT, PREVIEW_MAGIC, len(jpeg_bytes)) + jpeg_bytes
