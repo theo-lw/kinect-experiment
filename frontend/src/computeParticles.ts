@@ -18,6 +18,8 @@ import {
   cross,
 } from 'three/tsl';
 
+import type { SkeletonData } from './types';
+
 const PARTICLE_COUNT = 4096;
 
 /**
@@ -27,9 +29,28 @@ const PARTICLE_COUNT = 4096;
  * to limb swing velocity with zero CPU readback.
  */
 export class WebGPUKineticParticles {
-  constructor(renderer) {
+  readonly renderer: THREE.WebGPURenderer;
+  enabled: boolean;
+  active: boolean;
+  mesh: THREE.Mesh<THREE.InstancedBufferGeometry, THREE.SpriteNodeMaterial> | null;
+
+  readonly positions?: ReturnType<typeof instancedArray>;
+  readonly velocities?: ReturnType<typeof instancedArray>;
+  private uDt?: ReturnType<typeof uniform<number>>;
+  private uActive?: ReturnType<typeof uniform<number>>;
+  private uEnergy?: ReturnType<typeof uniform<number>>;
+  private uTarget0?: ReturnType<typeof uniform<THREE.Vector3>>;
+  private uTarget1?: ReturnType<typeof uniform<THREE.Vector3>>;
+  private uTarget2?: ReturnType<typeof uniform<THREE.Vector3>>;
+  private uTarget3?: ReturnType<typeof uniform<THREE.Vector3>>;
+  private initCompute?: THREE.ComputeNode;
+  private updateCompute?: THREE.ComputeNode;
+
+  constructor(renderer: THREE.WebGPURenderer) {
     this.renderer = renderer;
-    this.enabled = Boolean(renderer.backend && renderer.backend.isWebGPUBackend);
+    this.enabled = Boolean(
+      renderer.backend && 'isWebGPUBackend' in renderer.backend && renderer.backend.isWebGPUBackend
+    );
     this.active = this.enabled;
     this.mesh = null;
 
@@ -37,16 +58,25 @@ export class WebGPUKineticParticles {
       return;
     }
 
-    this.positions = instancedArray(PARTICLE_COUNT, 'vec3');
-    this.velocities = instancedArray(PARTICLE_COUNT, 'vec3');
+    const positions = instancedArray(PARTICLE_COUNT, 'vec3');
+    const velocities = instancedArray(PARTICLE_COUNT, 'vec3');
+    this.positions = positions;
+    this.velocities = velocities;
 
-    this.uDt = uniform(0.016);
-    this.uActive = uniform(0.0);
-    this.uEnergy = uniform(0.0);
-    this.uTarget0 = uniform(new THREE.Vector3(0, 0.2, 2.0)); // Left hand
-    this.uTarget1 = uniform(new THREE.Vector3(0, 0.2, 2.0)); // Right hand
-    this.uTarget2 = uniform(new THREE.Vector3(0, 0.1, 2.0)); // Torso
-    this.uTarget3 = uniform(new THREE.Vector3(0, 0.6, 2.0)); // Head
+    const uDt = uniform(0.016);
+    const uActive = uniform(0.0);
+    const uEnergy = uniform(0.0);
+    const uTarget0 = uniform(new THREE.Vector3(0, 0.2, 2.0)); // Left hand
+    const uTarget1 = uniform(new THREE.Vector3(0, 0.2, 2.0)); // Right hand
+    const uTarget2 = uniform(new THREE.Vector3(0, 0.1, 2.0)); // Torso
+    const uTarget3 = uniform(new THREE.Vector3(0, 0.6, 2.0)); // Head
+    this.uDt = uDt;
+    this.uActive = uActive;
+    this.uEnergy = uEnergy;
+    this.uTarget0 = uTarget0;
+    this.uTarget1 = uTarget1;
+    this.uTarget2 = uTarget2;
+    this.uTarget3 = uTarget3;
 
     // Initialize particles in a calm volumetric nebula in front of the Kinect
     this.initCompute = Fn(() => {
@@ -54,27 +84,27 @@ export class WebGPUKineticParticles {
       const rx = hash(idx.add(11)).sub(0.5).mul(2.4);
       const ry = hash(idx.add(73)).sub(0.5).mul(1.8);
       const rz = hash(idx.add(197)).mul(2.6).add(0.9);
-      this.positions.element(idx).assign(vec3(rx, ry, rz));
-      this.velocities.element(idx).assign(vec3(0, 0, 0));
+      positions.element(idx).assign(vec3(rx, ry, rz));
+      velocities.element(idx).assign(vec3(0, 0, 0));
     })().compute(PARTICLE_COUNT);
 
     // Per-frame WebGPU Compute Shader: orbital attraction + velocity burst around live joints
     this.updateCompute = Fn(() => {
       const idx = instanceIndex;
-      const pos = this.positions.element(idx);
-      const vel = this.velocities.element(idx);
+      const pos = positions.element(idx);
+      const vel = velocities.element(idx);
 
       // Assign each particle deterministically to one of the 4 body anchors (LHand, RHand, Torso, Head)
       const bucket = int(idx).mod(4);
-      const target = vec3(this.uTarget2).toVar();
+      const target = vec3(uTarget2).toVar();
       If(bucket.equal(0), () => {
-        target.assign(this.uTarget0);
+        target.assign(uTarget0);
       });
       If(bucket.equal(1), () => {
-        target.assign(this.uTarget1);
+        target.assign(uTarget1);
       });
       If(bucket.equal(3), () => {
-        target.assign(this.uTarget3);
+        target.assign(uTarget3);
       });
 
       const toTarget = target.sub(pos);
@@ -85,16 +115,16 @@ export class WebGPUKineticParticles {
       const swirl = normalize(cross(dir, vec3(0.0, 1.0, 0.0)).add(vec3(0.001, 0.0, 0.001)));
 
       // When a skeleton is tracked, pull tightly & burst with limb velocity; otherwise gently drift
-      const pullStrength = mix(float(0.35), float(3.8).add(this.uEnergy.mul(2.2)), this.uActive);
-      const swirlStrength = mix(float(0.18), float(1.4).add(this.uEnergy.mul(1.5)), this.uActive);
+      const pullStrength = mix(float(0.35), float(3.8).add(uEnergy.mul(2.2)), uActive);
+      const swirlStrength = mix(float(0.18), float(1.4).add(uEnergy.mul(1.5)), uActive);
 
       // Repel slightly inside very close core radius so particles form a luminous sheath around limbs
-      const coreRepel = smoothstep(0.16, 0.02, dist).mul(4.5).mul(this.uActive);
+      const coreRepel = smoothstep(0.16, 0.02, dist).mul(4.5).mul(uActive);
       const accel = dir
         .mul(pullStrength.sub(coreRepel))
         .add(swirl.mul(swirlStrength));
 
-      const dt = clamp(this.uDt, 0.001, 0.033);
+      const dt = clamp(uDt, 0.001, 0.033);
       const nextVel = vel.add(accel.mul(dt)).mul(float(0.94));
       const nextPos = pos.add(nextVel.mul(dt));
 
@@ -110,7 +140,7 @@ export class WebGPUKineticParticles {
     geo.attributes.uv = basePlane.attributes.uv;
     geo.instanceCount = PARTICLE_COUNT;
 
-    const speedNorm = clamp(length(this.velocities.toAttribute()).mul(0.55), 0.0, 1.0);
+    const speedNorm = clamp(length(velocities.toAttribute()).mul(0.55), 0.0, 1.0);
     const cCalm = vec3(0.12, 0.78, 1.0);
     const cHot = vec3(1.0, 0.32, 0.92);
     const cWhite = vec3(1.0, 0.95, 1.0);
@@ -126,10 +156,10 @@ export class WebGPUKineticParticles {
       blending: THREE.AdditiveBlending,
       sizeAttenuation: true,
     });
-    mat.positionNode = this.positions.toAttribute();
+    mat.positionNode = positions.toAttribute();
     mat.scaleNode = mix(float(0.014), float(0.034), speedNorm);
     mat.colorNode = colFinal.mul(1.8);
-    mat.opacityNode = glow.mul(glow).mul(mix(float(0.22), float(0.85), this.uActive));
+    mat.opacityNode = glow.mul(glow).mul(mix(float(0.22), float(0.85), uActive));
 
     this.mesh = new THREE.Mesh(geo, mat);
     this.mesh.frustumCulled = false;
@@ -144,8 +174,21 @@ export class WebGPUKineticParticles {
     }
   }
 
-  update(dt, skeletons) {
-    if (!this.enabled || !this.mesh) return;
+  update(dt: number, skeletons: SkeletonData[]): void {
+    if (
+      !this.enabled ||
+      !this.mesh ||
+      !this.uDt ||
+      !this.uActive ||
+      !this.uEnergy ||
+      !this.uTarget0 ||
+      !this.uTarget1 ||
+      !this.uTarget2 ||
+      !this.uTarget3 ||
+      !this.updateCompute
+    ) {
+      return;
+    }
     this.mesh.visible = this.active;
     if (!this.active) return;
 
@@ -177,7 +220,7 @@ export class WebGPUKineticParticles {
     }
   }
 
-  setVisible(v) {
+  setVisible(v: boolean): void {
     this.active = Boolean(v) && this.enabled;
     if (this.mesh) this.mesh.visible = this.active;
   }

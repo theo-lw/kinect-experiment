@@ -17,38 +17,58 @@ import {
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
-import { KinectPointCloud } from './pointCloudRenderer.js';
-import { SkeletonRigManager, SKELETON_PALETTES } from './skeletonRenderer.js';
-import { WebGPUKineticParticles } from './computeParticles.js';
+import { KinectPointCloud } from './pointCloudRenderer';
+import { SkeletonRigManager, SKELETON_PALETTES } from './skeletonRenderer';
+import { WebGPUKineticParticles } from './computeParticles';
+import type {
+  CameraPresetName,
+  ClientCommand,
+  CloudColorMode,
+  ModelQuality,
+  PreviewMode,
+  ServerMessage,
+  SkeletonData,
+  TrackingMode,
+} from './types';
+
+function getRequiredElement<T extends HTMLElement>(id: string): T {
+  const el = document.getElementById(id);
+  if (!el) {
+    throw new Error(`Missing required DOM element: #${id}`);
+  }
+  return el as T;
+}
 
 // --- DOM Elements ---
-const viewport = document.getElementById('viewport');
-const statusDot = document.getElementById('status-dot');
-const statusText = document.getElementById('status-text');
-const rendererBadge = document.getElementById('renderer-badge');
-const fpsBadge = document.getElementById('fps-badge');
-const latencyBadge = document.getElementById('latency-badge');
-const skelBadge = document.getElementById('skel-badge');
-const velBadge = document.getElementById('vel-badge');
-const skeletonListEl = document.getElementById('skeleton-list');
-const emptyHintEl = document.getElementById('empty-hint');
-const imuReadout = document.getElementById('imu-readout');
-const pipImg = document.getElementById('pip-img');
-const pipFrame = document.getElementById('pip-frame');
+const viewport = getRequiredElement<HTMLDivElement>('viewport');
+const statusDot = getRequiredElement<HTMLSpanElement>('status-dot');
+const statusText = getRequiredElement<HTMLDivElement>('status-text');
+const rendererBadge = getRequiredElement<HTMLSpanElement>('renderer-badge');
+const fpsBadge = getRequiredElement<HTMLSpanElement>('fps-badge');
+const latencyBadge = getRequiredElement<HTMLSpanElement>('latency-badge');
+const skelBadge = getRequiredElement<HTMLSpanElement>('skel-badge');
+const velBadge = getRequiredElement<HTMLSpanElement>('vel-badge');
+const skeletonListEl = getRequiredElement<HTMLElement>('skeleton-list');
+const emptyHintEl = getRequiredElement<HTMLDivElement>('empty-hint');
+const imuReadout = getRequiredElement<HTMLDivElement>('imu-readout');
+const pipImg = getRequiredElement<HTMLImageElement>('pip-img');
+const pipFrame = getRequiredElement<HTMLDivElement>('pip-frame');
 
-const optCloud = document.getElementById('opt-cloud');
-const optPtsize = document.getElementById('opt-ptsize');
-const valPtsize = document.getElementById('val-ptsize');
-const optSwarm = document.getElementById('opt-swarm');
-const optTrails = document.getElementById('opt-trails');
-const optBloom = document.getElementById('opt-bloom');
-const optMirror = document.getElementById('opt-mirror');
-const optAutolevel = document.getElementById('opt-autolevel');
-const optFrustum = document.getElementById('opt-frustum');
-const optTilt = document.getElementById('opt-tilt');
-const valTilt = document.getElementById('val-tilt');
-const btnLockBg = document.getElementById('btn-lock-bg');
-const btnClearBg = document.getElementById('btn-clear-bg');
+const optCloud = getRequiredElement<HTMLInputElement>('opt-cloud');
+const optPtsize = getRequiredElement<HTMLInputElement>('opt-ptsize');
+const valPtsize = getRequiredElement<HTMLElement>('val-ptsize');
+const optSwarm = getRequiredElement<HTMLInputElement>('opt-swarm');
+const optTrails = getRequiredElement<HTMLInputElement>('opt-trails');
+const optBloom = getRequiredElement<HTMLInputElement>('opt-bloom');
+const optMirror = getRequiredElement<HTMLInputElement>('opt-mirror');
+const optAutolevel = getRequiredElement<HTMLInputElement>('opt-autolevel');
+const optFrustum = getRequiredElement<HTMLInputElement>('opt-frustum');
+const optTilt = getRequiredElement<HTMLInputElement>('opt-tilt');
+const valTilt = getRequiredElement<HTMLElement>('val-tilt');
+const btnLockBg = getRequiredElement<HTMLButtonElement>('btn-lock-bg');
+const btnClearBg = getRequiredElement<HTMLButtonElement>('btn-clear-bg');
+const controlDock = getRequiredElement<HTMLElement>('control-dock');
+const toggleDockBtn = getRequiredElement<HTMLButtonElement>('toggle-dock-btn');
 
 // --- Scene & WebGPU Renderer (automatic WebGL 2 fallback if WebGPU unavailable) ---
 const scene = new THREE.Scene();
@@ -75,7 +95,9 @@ viewport.appendChild(renderer.domElement);
 
 await renderer.init();
 
-const isWebGPU = Boolean(renderer.backend && renderer.backend.isWebGPUBackend);
+const isWebGPU = Boolean(
+  renderer.backend && 'isWebGPUBackend' in renderer.backend && renderer.backend.isWebGPUBackend
+);
 if (isWebGPU) {
   let adapterLabel = 'WEBGPU · WGSL COMPUTE';
   try {
@@ -98,7 +120,7 @@ if (isWebGPU) {
 }
 
 // --- Post-Processing Bloom via Three.js TSL ---
-let postProcessing = null;
+let postProcessing: THREE.PostProcessing | null = null;
 let bloomEnabled = true;
 try {
   postProcessing = new THREE.PostProcessing(renderer);
@@ -178,7 +200,7 @@ scene.add(floorMesh);
 const sensorGroup = new THREE.Group();
 scene.add(sensorGroup);
 
-function buildKinectModel() {
+function buildKinectModel(): { group: THREE.Group; ledMat: THREE.MeshBasicNodeMaterial } {
   const g = new THREE.Group();
   const bodyMat = new THREE.MeshStandardNodeMaterial({
     color: 0x161c28,
@@ -213,7 +235,7 @@ function buildKinectModel() {
 const kinectModel = buildKinectModel();
 sensorGroup.add(kinectModel.group);
 
-function buildFovFrustum() {
+function buildFovFrustum(): THREE.LineSegments {
   const zFar = 4.0;
   const halfW = Math.tan(THREE.MathUtils.degToRad(57 / 2)) * zFar;
   const halfH = Math.tan(THREE.MathUtils.degToRad(43 / 2)) * zFar;
@@ -269,7 +291,12 @@ stageRoot.scale.x = -1;
 pipImg.classList.add('mirrored');
 
 // --- Camera Presets ---
-const CAMERA_PRESETS = {
+interface CameraPreset {
+  readonly pos: readonly [number, number, number];
+  readonly target: readonly [number, number, number];
+}
+
+const CAMERA_PRESETS: Record<CameraPresetName, CameraPreset> = {
   orbit: { pos: [2.3, 1.45, -1.2], target: [0, 0.1, 2.0] },
   front: { pos: [0.0, 0.35, -1.4], target: [0, 0.0, 2.0] },
   side: { pos: [3.6, 0.45, 2.0], target: [0, 0.0, 2.0] },
@@ -277,8 +304,16 @@ const CAMERA_PRESETS = {
   pov: { pos: [0.0, 0.05, 0.05], target: [0, 0.0, 2.2] },
 };
 
-let camAnim = null;
-function setCameraPreset(name) {
+interface CameraAnimation {
+  startPos: THREE.Vector3;
+  endPos: THREE.Vector3;
+  startTarget: THREE.Vector3;
+  endTarget: THREE.Vector3;
+  t: number;
+}
+
+let camAnim: CameraAnimation | null = null;
+function setCameraPreset(name: CameraPresetName): void {
   const preset = CAMERA_PRESETS[name];
   if (!preset) return;
   camAnim = {
@@ -291,16 +326,16 @@ function setCameraPreset(name) {
 }
 
 // --- WebSocket Connection & Telemetry ---
-let ws = null;
+let ws: WebSocket | null = null;
 let latestPitch = 0;
 let latestRoll = 0;
-let latestSkeletons = [];
+let latestSkeletons: SkeletonData[] = [];
 let tiltSliderDragging = false;
-let lastPipUrl = null;
-let currentPreviewMode = 'relief';
-let currentCloudMode = 1; // 1 = Depth Plasma (dark-room default!)
+let lastPipUrl: string | null = null;
+let currentPreviewMode: PreviewMode = 'relief';
+let currentCloudMode: CloudColorMode = 1; // 1 = Depth Plasma (dark-room default!)
 
-const LED_HEX_MAP = {
+const LED_HEX_MAP: Record<number, number> = {
   0: 0x222834,
   1: 0x2cff82,
   2: 0xff3b52,
@@ -309,13 +344,13 @@ const LED_HEX_MAP = {
   6: 0xff6b33,
 };
 
-function sendCmd(obj) {
+function sendCmd(obj: ClientCommand): void {
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(obj));
   }
 }
 
-function updateSkeletonLegend(skeletons) {
+function updateSkeletonLegend(skeletons: SkeletonData[]): void {
   skeletonListEl.querySelectorAll('.skel-card').forEach((el) => el.remove());
 
   if (!skeletons || skeletons.length === 0) {
@@ -342,13 +377,14 @@ function updateSkeletonLegend(skeletons) {
   }
 }
 
-function connectWebSocket() {
+function connectWebSocket(): void {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const url = `${proto}//${window.location.host}/ws`;
-  ws = new WebSocket(url);
-  ws.binaryType = 'arraybuffer';
+  const socket = new WebSocket(url);
+  socket.binaryType = 'arraybuffer';
+  ws = socket;
 
-  ws.onopen = () => {
+  socket.onopen = () => {
     statusDot.classList.add('online');
     statusText.textContent = 'WebSocket linked · awaiting IR depth frames';
     sendCmd({
@@ -360,17 +396,17 @@ function connectWebSocket() {
     });
   };
 
-  ws.onclose = () => {
+  socket.onclose = () => {
     statusDot.classList.remove('online');
     statusText.textContent = 'Reconnecting to Kinect server...';
     setTimeout(connectWebSocket, 1000);
   };
 
-  ws.onerror = () => ws.close();
+  socket.onerror = () => socket.close();
 
-  ws.onmessage = (ev) => {
+  socket.onmessage = (ev: MessageEvent<string | ArrayBuffer>) => {
     if (typeof ev.data === 'string') {
-      const msg = JSON.parse(ev.data);
+      const msg = JSON.parse(ev.data) as ServerMessage;
       if (msg.type === 'frame') {
         statusDot.classList.toggle('online', Boolean(msg.connected));
         const modeTag = msg.tracking_mode === 'ir_depth' ? '830nm IR DEPTH (DARK-ROOM)' : 'RGB + DEPTH';
@@ -433,36 +469,38 @@ function connectWebSocket() {
 connectWebSocket();
 
 // --- UI Bindings ---
-document.getElementById('toggle-dock-btn').addEventListener('click', () => {
-  const dock = document.getElementById('control-dock');
-  const collapsed = dock.classList.toggle('collapsed');
-  document.getElementById('toggle-dock-btn').textContent = collapsed ? '+' : '−';
+toggleDockBtn.addEventListener('click', () => {
+  const collapsed = controlDock.classList.toggle('collapsed');
+  toggleDockBtn.textContent = collapsed ? '+' : '−';
 });
 
-document.querySelectorAll('[data-track-mode]').forEach((btn) => {
+document.querySelectorAll<HTMLButtonElement>('[data-track-mode]').forEach((btn) => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('[data-track-mode]').forEach((b) => b.classList.remove('active'));
     btn.classList.add('active');
-    sendCmd({ cmd: 'set_tracking_mode', mode: btn.dataset.trackMode });
+    const mode = btn.dataset.trackMode as TrackingMode | undefined;
+    if (mode) sendCmd({ cmd: 'set_tracking_mode', mode });
   });
 });
 
-document.querySelectorAll('[data-quality]').forEach((btn) => {
+document.querySelectorAll<HTMLButtonElement>('[data-quality]').forEach((btn) => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('[data-quality]').forEach((b) => b.classList.remove('active'));
     btn.classList.add('active');
-    sendCmd({ cmd: 'set_model_quality', quality: btn.dataset.quality });
+    const quality = btn.dataset.quality as ModelQuality | undefined;
+    if (quality) sendCmd({ cmd: 'set_model_quality', quality });
   });
 });
 
 btnLockBg.addEventListener('click', () => sendCmd({ cmd: 'lock_bg' }));
 btnClearBg.addEventListener('click', () => sendCmd({ cmd: 'clear_bg' }));
 
-document.querySelectorAll('[data-cam]').forEach((btn) => {
+document.querySelectorAll<HTMLButtonElement>('[data-cam]').forEach((btn) => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('[data-cam]').forEach((b) => b.classList.remove('active'));
     btn.classList.add('active');
-    setCameraPreset(btn.dataset.cam);
+    const preset = btn.dataset.cam as CameraPresetName | undefined;
+    if (preset) setCameraPreset(preset);
   });
 });
 
@@ -475,11 +513,11 @@ optCloud.addEventListener('change', () => {
   });
 });
 
-document.querySelectorAll('[data-cloud-mode]').forEach((btn) => {
+document.querySelectorAll<HTMLButtonElement>('[data-cloud-mode]').forEach((btn) => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('[data-cloud-mode]').forEach((b) => b.classList.remove('active'));
     btn.classList.add('active');
-    currentCloudMode = Number(btn.dataset.cloudMode);
+    currentCloudMode = Number(btn.dataset.cloudMode) as CloudColorMode;
     pointCloud.setColorMode(currentCloudMode);
     sendCmd({ cmd: 'config', cloud_needs_rgb: currentCloudMode === 0 });
   });
@@ -527,7 +565,7 @@ window.addEventListener('pointerup', () => {
   tiltSliderDragging = false;
 });
 
-document.querySelectorAll('[data-led]').forEach((btn) => {
+document.querySelectorAll<HTMLButtonElement>('[data-led]').forEach((btn) => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('[data-led]').forEach((b) => b.classList.remove('active'));
     btn.classList.add('active');
@@ -535,11 +573,13 @@ document.querySelectorAll('[data-led]').forEach((btn) => {
   });
 });
 
-document.querySelectorAll('[data-pip]').forEach((btn) => {
+document.querySelectorAll<HTMLButtonElement>('[data-pip]').forEach((btn) => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('[data-pip]').forEach((b) => b.classList.remove('active'));
     btn.classList.add('active');
-    currentPreviewMode = btn.dataset.pip;
+    const mode = btn.dataset.pip as PreviewMode | undefined;
+    if (!mode) return;
+    currentPreviewMode = mode;
     pipFrame.classList.toggle('hidden', currentPreviewMode === 'off');
     sendCmd({ cmd: 'config', preview_mode: currentPreviewMode });
   });
@@ -556,7 +596,7 @@ let renderFrames = 0;
 let renderFpsT0 = performance.now();
 let prevFrameMs = performance.now();
 
-function animate() {
+function animate(): void {
   const now = performance.now();
   const dt = Math.min(0.05, (now - prevFrameMs) * 0.001);
   prevFrameMs = now;

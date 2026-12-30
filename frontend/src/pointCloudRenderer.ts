@@ -13,6 +13,8 @@ import {
   time,
 } from 'three/tsl';
 
+import type { CloudColorMode } from './types';
+
 const MAX_POINTS = 28000;
 
 /**
@@ -21,6 +23,18 @@ const MAX_POINTS = 28000;
  * Defaults to Depth Plasma (mode 1) for 100% dark-room operation!
  */
 export class KinectPointCloud {
+  readonly positions: Float32Array;
+  readonly colors: Float32Array;
+  readonly posAttr: THREE.InstancedBufferAttribute;
+  readonly colAttr: THREE.InstancedBufferAttribute;
+  readonly uPointSize: ReturnType<typeof uniform<number>>;
+  readonly uColorMode: ReturnType<typeof uniform<number>>;
+  readonly uOpacity: ReturnType<typeof uniform<number>>;
+  readonly mesh: THREE.Mesh<THREE.InstancedBufferGeometry, THREE.SpriteNodeMaterial>;
+  readonly geometry: THREE.InstancedBufferGeometry;
+  readonly material: THREE.SpriteNodeMaterial;
+  pointCount: number;
+
   constructor() {
     this.positions = new Float32Array(MAX_POINTS * 3);
     this.colors = new Float32Array(MAX_POINTS * 3);
@@ -60,7 +74,11 @@ export class KinectPointCloud {
 
     // Hologram LiDAR scanline mode
     const scanWave = sin(instPos.y.mul(14.0).sub(time.mul(4.5))).mul(0.5).add(0.5);
-    const holoColor = mix(vec3(0.04, 0.55, 0.85), vec3(0.45, 0.98, 1.0), scanWave.mul(0.75).add(0.25));
+    const holoColor = mix(
+      vec3(0.04, 0.55, 0.85),
+      vec3(0.45, 0.98, 1.0),
+      scanWave.mul(0.75).add(0.25)
+    );
 
     const isDepth = smoothstep(0.5, 1.0, this.uColorMode).mul(
       float(1.0).sub(smoothstep(1.5, 2.0, this.uColorMode))
@@ -91,7 +109,7 @@ export class KinectPointCloud {
     this.pointCount = 0;
   }
 
-  updateFromPacket(buffer) {
+  updateFromPacket(buffer: ArrayBuffer): void {
     const view = new DataView(buffer);
     const count = Math.min(view.getUint32(4, true), MAX_POINTS);
     this.pointCount = count;
@@ -125,15 +143,15 @@ export class KinectPointCloud {
     this.geometry.instanceCount = count;
   }
 
-  setColorMode(mode) {
+  setColorMode(mode: CloudColorMode): void {
     this.uColorMode.value = mode;
   }
 
-  setPointSize(sizeMeters) {
+  setPointSize(sizeMeters: number): void {
     this.uPointSize.value = sizeMeters;
   }
 
-  setVisible(visible) {
+  setVisible(visible: boolean): void {
     this.mesh.visible = visible;
   }
 }
