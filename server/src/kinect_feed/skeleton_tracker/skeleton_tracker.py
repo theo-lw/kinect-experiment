@@ -18,6 +18,7 @@ from typing import Dict, List, Optional, Tuple
 import cv2
 import mediapipe as mp
 import numpy as np
+import numpy.typing as npt
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision
 from mediapipe.tasks.python.vision.pose_landmarker import PoseLandmarker
@@ -113,12 +114,27 @@ from .tracked_person_state import TrackedPersonState
 
 
 class KinectSkeletonTracker:
+    """Real-time 3D multi-person skeleton tracker powered by Kinect IR depth and MediaPipe Pose.
+
+    Synthesizes virtual-lit dark-room depth relief images from the Kinect's active-IR depth
+    map (or uses RGB when configured), runs MediaPipe PoseLandmarker, lifts 2D landmarks
+    into metric 3D camera coordinates with 1-Euro smoothing and velocity estimation, and
+    packs binary point cloud and JPEG preview packets for streaming clients.
+    """
+
     def __init__(
         self,
         lite_model_path: Path,
         full_model_path: Optional[Path] = None,
         max_poses: int = DEFAULT_MAX_POSES,
     ) -> None:
+        """Initialize the tracker with MediaPipe model paths and tracking state.
+
+        Args:
+            lite_model_path: Path to the default low-latency MediaPipe pose model.
+            full_model_path: Optional path to the higher-accuracy MediaPipe pose model.
+            max_poses: Maximum number of people to detect and track simultaneously.
+        """
         self.lite_model_path = lite_model_path
         self.full_model_path = full_model_path
         self.max_poses = max_poses
@@ -144,6 +160,17 @@ class KinectSkeletonTracker:
         self.last_relief_rgb: Optional[np.ndarray] = None
 
     def _create_landmarker(self, model_path: Path) -> PoseLandmarker:
+        """Instantiate a MediaPipe ``PoseLandmarker`` configured for video streaming.
+
+        Args:
+            model_path: Filesystem path to the ``.task`` model bundle.
+
+        Returns:
+            Initialized ``PoseLandmarker`` instance.
+
+        Raises:
+            FileNotFoundError: If ``model_path`` does not exist on disk.
+        """
         if not model_path.exists():
             raise FileNotFoundError(f"Pose model not found at {model_path}")
         base_options = mp_python.BaseOptions(model_asset_path=str(model_path))
@@ -159,6 +186,14 @@ class KinectSkeletonTracker:
         return PoseLandmarker.create_from_options(options)
 
     def set_model_quality(self, quality: str) -> None:
+        """Hot-swap between the ``"lite"`` and ``"full"`` MediaPipe pose models.
+
+        Falls back to the lite model if ``"full"`` is requested without an available
+        full model file.
+
+        Args:
+            quality: Desired quality tier (``"lite"`` or ``"full"``).
+        """
         if quality == self.model_quality:
             return
         target_model_path = (
@@ -177,19 +212,27 @@ class KinectSkeletonTracker:
             pass
 
     def start_background_capture(self) -> None:
+        """Begin capturing depth frames to lock a static 3D room background model."""
         self._background_capture_frames = []
         self._is_capturing_background = True
 
     def clear_background(self) -> None:
+        """Discard any locked or in-progress 3D room background depth model."""
         self._background_depth_mm = None
         self._background_capture_frames = []
         self._is_capturing_background = False
         self.background_locked = False
 
     def close(self) -> None:
+        """Release underlying MediaPipe PoseLandmarker resources."""
         self._landmarker.close()
 
     def _update_background_capture(self, depth_mm: np.ndarray) -> None:
+        """Accumulate depth frames during background calibration and compute the median model.
+
+        Args:
+            depth_mm: Current ``(480, 640)`` ``uint16`` depth frame in millimeters.
+        """
         if not self._is_capturing_background:
             return
         self._background_capture_frames.append(depth_mm.astype(np.float32))
@@ -209,6 +252,14 @@ class KinectSkeletonTracker:
             self.background_locked = True
 
     def _compute_foreground_mask(self, depth_mm: np.ndarray) -> np.ndarray:
+        """Build a boolean mask of valid depth pixels in front of any locked room background.
+
+        Args:
+            depth_mm: ``(480, 640)`` ``uint16`` depth map in millimeters.
+
+        Returns:
+            Boolean mask with ``True`` for valid foreground depth pixels.
+        """
         valid_depth_mask = (depth_mm >= MIN_DEPTH_MM) & (depth_mm <= MAX_DEPTH_MM)
         if self._background_depth_mm is None:
             return valid_depth_mask
@@ -222,22 +273,31 @@ class KinectSkeletonTracker:
         return valid_depth_mask & is_foreground_mask
 
     def build_darkroom_relief(self, depth_mm: np.ndarray) -> np.ndarray:
-        """
-        Synthesizes a silky-smooth, hole-filled 3D virtual-lit sculptural image (320x240 RGB)
-        100% from the Kinect's 830nm IR depth map in < 2.8ms. Works in pitch-black darkness!
+        """Synthesize a hole-filled, virtual-lit 3D depth relief image from IR depth data.
+
+        Converts foreground depth into disparity, applies morphological closing and
+        bilateral filtering, computes Sobel surface normals, and shades the surface
+        with dual virtual studio lights so pose detection works in total darkness.
+
+        Args:
+            depth_mm: ``(480, 640)`` ``uint16`` depth map in millimeters.
+
+        Returns:
+            ``(240, 320, 3)`` ``uint8`` grayscale-as-RGB relief image (also cached in
+            ``self.last_relief_rgb``).
         """
         foreground_mask = self._compute_foreground_mask(depth_mm)
         depth_small_mm = cv2.resize(depth_mm, RELIEF_SIZE, interpolation=cv2.INTER_NEAREST)
-        foreground_small_mask = (
+        foreground_small_mask: npt.NDArray[np.bool_] = (
             cv2.resize(foreground_mask.astype(np.uint8), RELIEF_SIZE, interpolation=cv2.INTER_NEAREST) > 0
         )
 
         # Inverse-depth (disparity) mapping: gives finest detail on foreground humans (0.5m-3.0m)
         disparity_u8 = np.zeros_like(depth_small_mm, dtype=np.uint8)
         clamped_depth_mm = np.clip(depth_small_mm.astype(np.float32), float(MIN_DEPTH_MM), float(MAX_DEPTH_MM))
-        normalized_disparity = (1.0 / clamped_depth_mm - 1.0 / MAX_DEPTH_MM) / (
+        normalized_disparity: npt.NDArray[np.float32] = (1.0 / clamped_depth_mm - 1.0 / MAX_DEPTH_MM) / (
             1.0 / MIN_DEPTH_MM - 1.0 / MAX_DEPTH_MM
-        )
+        ) # the greater the depth, the greater the normalized disparity
         disparity_u8[foreground_small_mask] = np.clip(
             DISPARITY_MIN_VALUE + normalized_disparity[foreground_small_mask] * DISPARITY_SCALE,
             DISPARITY_MIN_VALUE,
@@ -288,6 +348,18 @@ class KinectSkeletonTracker:
         pixel_y: float,
         radius: int = DEFAULT_DEPTH_SAMPLE_RADIUS_PX,
     ) -> Optional[float]:
+        """Sample a foreground-biased depth value in meters around a 2D pixel location.
+
+        Args:
+            depth_mm: ``(480, 640)`` ``uint16`` depth map in millimeters.
+            pixel_x: Horizontal pixel coordinate in sensor space.
+            pixel_y: Vertical pixel coordinate in sensor space.
+            radius: Half-width in pixels of the square neighborhood to sample.
+
+        Returns:
+            Low-percentile depth estimate in meters, or ``None`` if out of bounds or
+            fewer than ``MIN_VALID_DEPTH_SAMPLES`` valid depth pixels are present.
+        """
         center_x = int(round(pixel_x))
         center_y = int(round(pixel_y))
         if center_x < 0 or center_x >= FRAME_WIDTH or center_y < 0 or center_y >= FRAME_HEIGHT:
@@ -312,11 +384,35 @@ class KinectSkeletonTracker:
         depth_m: float,
         intrinsics: CameraIntrinsics,
     ) -> Tuple[float, float, float]:
+        """Unproject a 2D pixel and depth reading into mirrored 3D metric camera coordinates.
+
+        Args:
+            pixel_x: Horizontal pixel coordinate.
+            pixel_y: Vertical pixel coordinate.
+            depth_m: Depth along the optical axis in meters.
+            intrinsics: Depth camera pinhole intrinsics.
+
+        Returns:
+            3D coordinate tuple ``(x_m, y_m, depth_m)`` in meters.
+        """
         x_m = -((pixel_x - intrinsics.cx) * depth_m / intrinsics.fx)
         y_m = -((pixel_y - intrinsics.cy) * depth_m / intrinsics.fy)
         return x_m, y_m, depth_m
 
     def _match_track(self, centroid: np.ndarray, now: float, matched_track_ids: set[int]) -> TrackedPersonState:
+        """Associate a detected torso centroid with an existing track or create a new one.
+
+        Prunes stale tracks before nearest-neighbor matching within
+        ``TRACK_MAX_MATCH_DISTANCE_M``.
+
+        Args:
+            centroid: 3D torso centroid ``(x, y, z)`` in meters.
+            now: Current monotonic timestamp in seconds.
+            matched_track_ids: Track IDs already claimed in the current frame.
+
+        Returns:
+            Matched or newly created ``TrackedPersonState``.
+        """
         stale_track_ids = [
             track_id
             for track_id, track_state in self._tracks.items()
@@ -353,6 +449,20 @@ class KinectSkeletonTracker:
         return track_state
 
     def track(self, frame: KinectFrame, intrinsics: CameraIntrinsics) -> List[dict]:
+        """Detect, lift, match, and smooth 3D skeletons from a Kinect frame.
+
+        Runs pose detection on either the synthesized IR depth relief or RGB image,
+        anchors joint depths to Kinect sensor readings, tracks identities across frames,
+        applies per-joint 1-Euro smoothing, and estimates 3D joint velocities.
+
+        Args:
+            frame: Captured ``KinectFrame`` containing depth (and optional RGB) data.
+            intrinsics: Depth camera intrinsics used for 3D unprojection.
+
+        Returns:
+            List of JSON-serializable skeleton dictionaries containing track metadata,
+            torso summary, peak extremity speed, and 33 smoothed 3D joints with velocities.
+        """
         self._update_background_capture(frame.depth_mm)
 
         # Choose input image: DEFAULT is 100% IR Depth Relief (zero-light dark room!)
@@ -514,10 +624,21 @@ class KinectSkeletonTracker:
         stride: int = DEFAULT_POINT_CLOUD_STRIDE,
         apply_background_mask: bool = True,
     ) -> bytes:
-        """
-        Packs live 3D Kinect IR depth point cloud into compact binary 'KPC1':
-        Header (16 bytes): magic 'KPC1', uint32 count, float32 pitch_rad, float32 roll_rad
-        Payload: int16[count*3] (mm, padded to 4B) + uint8[count*3] (RGB or IR intensity)
+        """Pack a subsampled 3D depth point cloud into the compact binary ``KPC1`` format.
+
+        Header (16 bytes): magic ``b"KPC1"``, ``uint32`` point count, ``float32`` pitch_rad,
+        ``float32`` roll_rad.
+        Payload: ``int16[count * 3]`` coordinates in millimeters (padded to 4-byte alignment)
+        followed by ``uint8[count * 3]`` RGB colors (or synthetic IR depth shading).
+
+        Args:
+            frame: Captured ``KinectFrame`` providing depth, IMU orientation, and optional RGB.
+            intrinsics: Depth camera intrinsics used to unproject pixels into millimeters.
+            stride: Pixel sampling stride clamped to ``[MIN_POINT_CLOUD_STRIDE, MAX_POINT_CLOUD_STRIDE]``.
+            apply_background_mask: Whether to exclude pixels matching the locked room background.
+
+        Returns:
+            Serialized ``KPC1`` binary packet ready to send over WebSocket.
         """
         stride = max(MIN_POINT_CLOUD_STRIDE, min(MAX_POINT_CLOUD_STRIDE, int(stride)))
         if stride not in self._grid_cache:
@@ -579,6 +700,17 @@ class KinectSkeletonTracker:
         return header + points_bytes + padding_bytes + rgb_bytes
 
     def build_preview_packet(self, frame: KinectFrame, mode: str, skeletons: List[dict]) -> Optional[bytes]:
+        """Render a 2D preview frame with skeleton overlays into a binary ``KJPG`` packet.
+
+        Args:
+            frame: Captured ``KinectFrame`` to visualize.
+            mode: Preview visualization mode (``"off"``, ``"relief"``, ``"depth"``, or ``"rgb"``).
+            skeletons: Tracked skeleton dictionaries from ``track`` to overlay on the image.
+
+        Returns:
+            Binary packet prefixed with ``b"KJPG"`` and ``uint32`` JPEG byte length, or
+            ``None`` if previews are disabled or JPEG encoding fails.
+        """
         if mode == PREVIEW_MODE_OFF:
             return None
 

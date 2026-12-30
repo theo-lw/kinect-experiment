@@ -19,18 +19,39 @@ if TYPE_CHECKING:
 
 
 class TiltRequest(BaseModel):
+    """Request payload for setting the Kinect motor tilt angle.
+
+    Attributes:
+        angle: Desired tilt angle in degrees (clamped to ``[-27, 27]``).
+    """
+
     angle: int
 
 
 class LedRequest(BaseModel):
+    """Request payload for changing the Kinect status LED state.
+
+    Attributes:
+        led: libfreenect LED status code.
+    """
+
     led: int
 
 
 def create_router(hub: StreamHub) -> APIRouter:
+    """Create the FastAPI router bound to the given streaming hub.
+
+    Args:
+        hub: Central ``StreamHub`` coordinating hardware capture, tracking, and clients.
+
+    Returns:
+        Configured ``APIRouter`` exposing REST hardware endpoints and the ``/ws`` stream.
+    """
     router = APIRouter()
 
     @router.get("/api/status")
     async def api_status():
+        """Return current Kinect connection, tracker, performance, and calibration status."""
         return JSONResponse({
             "connected": hub.driver.connected,
             "error": hub.driver.last_error,
@@ -54,16 +75,24 @@ def create_router(hub: StreamHub) -> APIRouter:
 
     @router.post("/api/tilt")
     async def api_tilt(request: TiltRequest):
+        """Queue a Kinect tilt motor adjustment and return the clamped target angle."""
         hub.driver.set_tilt(request.angle)
         return {"ok": True, "angle": max(-27, min(27, request.angle))}
 
     @router.post("/api/led")
     async def api_led(request: LedRequest):
+        """Queue a Kinect status LED update and acknowledge the requested LED code."""
         hub.driver.set_led(request.led)
         return {"ok": True, "led": request.led}
 
     @router.websocket("/ws")
     async def websocket_endpoint(websocket: WebSocket):
+        """Handle a client WebSocket session for live telemetry and control commands.
+
+        Registers the client with the ``StreamHub``, sends an initial ``hello``
+        handshake containing skeleton topology and intrinsics, processes incoming
+        JSON control/configuration commands until disconnect, and unregisters on exit.
+        """
         await websocket.accept()
         client_id, subscription = hub.add_client(websocket)
 

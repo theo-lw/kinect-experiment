@@ -21,6 +21,16 @@ from .constants import (
 
 @dataclass
 class TrackedPersonState:
+    """Persistent multi-frame tracking state and smoothing filters for one detected person.
+
+    Attributes:
+        track_id: Stable numeric identifier assigned to the tracked person.
+        color_index: Palette slot index used to colorize this person's skeleton.
+        last_seen_time: Monotonic timestamp (seconds) of the most recent matched frame.
+        last_centroid: Last observed 3D torso centroid ``(x, y, z)`` in meters.
+        joint_filters: Per-landmark ``(x, y, z)`` ``AdaptiveLowPassFilter`` triplets.
+    """
+
     track_id: int
     color_index: int
     last_seen_time: float
@@ -30,6 +40,7 @@ class TrackedPersonState:
     )
 
     def __post_init__(self) -> None:
+        """Populate default per-joint ``(x, y, z)`` 1-Euro filters when not supplied."""
         if not self.joint_filters:
             # High speed_coefficient = ultra-snappy gaming response when punching/dodging!
             self.joint_filters = [

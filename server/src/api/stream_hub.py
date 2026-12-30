@@ -18,6 +18,13 @@ from .client_subscription import ClientSubscription
 
 
 class StreamHub:
+    """Central hub coordinating Kinect capture, 3D skeleton tracking, and client broadcasting.
+
+    Manages the lifecycle of ``KinectDriver`` and ``KinectSkeletonTracker``, tracks
+    active WebSocket subscriptions, dynamically toggles RGB capture based on demand,
+    and fans out JSON telemetry, binary point clouds, and JPEG previews to clients.
+    """
+
     def __init__(
         self,
         lite_model_path: Path,
@@ -25,6 +32,14 @@ class StreamHub:
         device_index: int = 0,
         max_poses: int = 4,
     ) -> None:
+        """Initialize the driver, skeleton tracker, and client registry.
+
+        Args:
+            lite_model_path: Path to the fast/lite MediaPipe pose landmarker model.
+            full_model_path: Path to the full-accuracy MediaPipe pose landmarker model.
+            device_index: Zero-based Kinect hardware device index.
+            max_poses: Maximum number of simultaneous skeletons to track.
+        """
         self.driver = KinectDriver(device_index=device_index)
         self.tracker = KinectSkeletonTracker(lite_model_path, full_model_path, max_poses=max_poses)
         self.clients: Dict[int, ClientSubscription] = {}
@@ -35,6 +50,11 @@ class StreamHub:
         self._running = False
 
     def sync_rgb_demand(self) -> None:
+        """Enable or disable Kinect RGB streaming based on current tracking and client demand.
+
+        Keeps the Kinect in IR-depth-only mode unless ``rgb_depth`` tracking is selected
+        or at least one connected client requests an RGB preview or RGB-colored point cloud.
+        """
         # Only pull RGB from USB if tracking mode is rgb_depth OR a client wants RGB preview/point-cloud!
         requires_rgb = self.tracker.tracking_mode == "rgb_depth" or any(
             (client.preview_mode == "rgb") or (client.point_cloud and client.cloud_needs_rgb)
@@ -43,6 +63,14 @@ class StreamHub:
         self.driver.set_rgb_enabled(requires_rgb)
 
     def add_client(self, websocket: WebSocket) -> Tuple[int, ClientSubscription]:
+        """Register a newly connected WebSocket client and sync RGB demand.
+
+        Args:
+            websocket: Accepted FastAPI WebSocket connection.
+
+        Returns:
+            Tuple of ``(client_id, subscription)`` for the registered client.
+        """
         subscription = ClientSubscription(websocket=websocket)
         client_id = id(websocket)
         self.clients[client_id] = subscription
@@ -50,15 +78,22 @@ class StreamHub:
         return client_id, subscription
 
     def remove_client(self, client_id: int) -> None:
+        """Unregister a WebSocket client by ID and refresh RGB demand.
+
+        Args:
+            client_id: Unique identifier returned by ``add_client``.
+        """
         self.clients.pop(client_id, None)
         self.sync_rgb_demand()
 
     async def start(self) -> None:
+        """Start Kinect hardware capture and spawn the async broadcast loop task."""
         self.driver.start()
         self._running = True
         self._broadcast_task = asyncio.create_task(self._broadcast_loop())
 
     async def stop(self) -> None:
+        """Stop the broadcast loop, shut down the Kinect driver, and close the tracker."""
         self._running = False
         if self._broadcast_task:
             self._broadcast_task.cancel()
@@ -70,6 +105,12 @@ class StreamHub:
         self.tracker.close()
 
     async def _broadcast_loop(self) -> None:
+        """Continuously fetch Kinect frames, run pose tracking, and stream data to clients.
+
+        Runs blocking capture, inference, point-cloud packing, and JPEG encoding in the
+        default executor, caches per-stride point clouds and per-mode previews across
+        clients within each frame, and prunes disconnected clients on send failures.
+        """
         event_loop = asyncio.get_running_loop()
         last_frame_id = -1
         fps_window_start = time.monotonic()

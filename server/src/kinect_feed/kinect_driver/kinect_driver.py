@@ -59,7 +59,19 @@ from .utils import _load_library, reset_kinect_usb_camera
 
 
 class KinectDriver:
+    """Thread-safe ctypes wrapper around OpenKinect ``libfreenect_sync`` for Xbox 360 Kinect.
+
+    Captures active-IR depth frames on a dedicated background thread, optionally pulls
+    registered RGB frames on demand, calibrates depth camera intrinsics, polls IMU
+    tilt/accelerometer telemetry, and processes queued motor tilt and LED commands.
+    """
+
     def __init__(self, device_index: int = DEFAULT_DEVICE_INDEX) -> None:
+        """Load native libfreenect libraries and initialize driver synchronization state.
+
+        Args:
+            device_index: Zero-based index of the Kinect sensor to open.
+        """
         self.device_index = device_index
         self._freenect_sync = _load_library(FREENECT_SYNC_LIB_NAME, FREENECT_SYNC_CANDIDATE_PATHS)
         self._freenect_core = _load_library(FREENECT_CORE_LIB_NAME, FREENECT_CORE_CANDIDATE_PATHS)
@@ -85,6 +97,7 @@ class KinectDriver:
         self._led_code: int = DEFAULT_LED_CODE
 
     def _configure_signatures(self) -> None:
+        """Declare ctypes ``argtypes`` and ``restype`` signatures for libfreenect C functions."""
         self._freenect_sync.freenect_sync_get_video.argtypes = [
             ctypes.POINTER(ctypes.c_void_p),
             ctypes.POINTER(ctypes.c_uint32),
@@ -138,6 +151,11 @@ class KinectDriver:
         self._freenect_core.freenect_get_tilt_degs.restype = ctypes.c_double
 
     def _calibrate_intrinsics(self) -> None:
+        """Estimate depth camera focal lengths and principal point via ``freenect_sync_camera_to_world``.
+
+        Samples three reference pixels at a known depth, derives ``(fx, fy, cx, cy)``,
+        and updates ``self.intrinsics`` if the computed focal lengths fall within sanity bounds.
+        """
         try:
             world_x_center, world_y_center = ctypes.c_double(), ctypes.c_double()
             world_x_right, world_y_right = ctypes.c_double(), ctypes.c_double()
@@ -188,6 +206,7 @@ class KinectDriver:
             pass
 
     def _poll_tilt_and_accel(self) -> None:
+        """Poll Kinect tilt state and 3-axis accelerometer, updating smoothed pitch and roll."""
         tilt_state_ptr = ctypes.c_void_p()
         status_code = self._freenect_sync.freenect_sync_get_tilt_state(ctypes.byref(tilt_state_ptr), self.device_index)
         if status_code != 0 or not tilt_state_ptr.value:
@@ -221,9 +240,15 @@ class KinectDriver:
             )
 
     def set_rgb_enabled(self, enabled: bool) -> None:
+        """Toggle on-demand RGB video streaming and depth-to-RGB registration.
+
+        Args:
+            enabled: ``True`` to capture RGB alongside registered depth; ``False`` for IR depth only.
+        """
         self.rgb_enabled = bool(enabled)
 
     def start(self) -> None:
+        """Reset the Kinect USB camera interface and launch the background capture thread."""
         if self._capture_thread and self._capture_thread.is_alive():
             return
         # Ensure clean USB state before starting libfreenect_sync isochronous transfers
@@ -237,6 +262,7 @@ class KinectDriver:
         self._capture_thread.start()
 
     def stop(self) -> None:
+        """Signal the capture thread to stop, wait for it to exit, and close libfreenect_sync."""
         self._stop_event.set()
         if self._capture_thread and self._capture_thread.is_alive():
             self._capture_thread.join(timeout=CAPTURE_THREAD_JOIN_TIMEOUT_SEC)
@@ -247,19 +273,38 @@ class KinectDriver:
         self.connected = False
 
     def set_tilt(self, angle_deg: int) -> None:
+        """Queue a motor tilt command clamped to the Kinect hardware angle limits.
+
+        Args:
+            angle_deg: Target tilt angle in degrees (clamped to ``[MIN_MOTOR_TILT_DEG, MAX_MOTOR_TILT_DEG]``).
+        """
         clamped_angle_deg = max(MIN_MOTOR_TILT_DEG, min(MAX_MOTOR_TILT_DEG, int(angle_deg)))
         self._command_queue.put(("tilt", clamped_angle_deg))
 
     def set_led(self, led_code: int) -> None:
+        """Queue an LED state update if ``led_code`` is a supported libfreenect LED constant.
+
+        Args:
+            led_code: libfreenect LED code (e.g., ``LED_GREEN``, ``LED_RED``, ``LED_OFF``).
+        """
         if led_code in VALID_LED_CODES:
             self._command_queue.put(("led", int(led_code)))
 
     def get_latest_frame(self, timeout: float = DEFAULT_FRAME_TIMEOUT_SEC) -> Optional[KinectFrame]:
+        """Wait for a new frame up to ``timeout`` seconds and return the latest captured frame.
+
+        Args:
+            timeout: Maximum duration in seconds to block waiting for the next frame event.
+
+        Returns:
+            Most recent ``KinectFrame``, or ``None`` if no frame has been captured yet.
+        """
         self._frame_event.wait(timeout=timeout)
         with self._lock:
             return self._latest_frame
 
     def _drain_commands(self) -> None:
+        """Execute all pending motor tilt and LED commands on the capture thread."""
         while not self._command_queue.empty():
             try:
                 command, value = self._command_queue.get_nowait()
@@ -276,6 +321,7 @@ class KinectDriver:
                 pass
 
     def _capture_loop(self) -> None:
+        """Continuously acquire depth/RGB frames, poll IMU telemetry, and publish ``KinectFrame`` instances."""
         video_ptr = ctypes.c_void_p()
         video_timestamp = ctypes.c_uint32()
         depth_ptr = ctypes.c_void_p()

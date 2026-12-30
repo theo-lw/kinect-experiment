@@ -16,6 +16,15 @@ from ..constants import (
 
 @dataclass
 class CameraIntrinsics:
+    """Pinhole camera intrinsic parameters for the Kinect depth sensor.
+
+    Attributes:
+        fx: Horizontal focal length in pixels.
+        fy: Vertical focal length in pixels.
+        cx: Horizontal principal point coordinate in pixels.
+        cy: Vertical principal point coordinate in pixels.
+    """
+
     fx: float = DEFAULT_INTRINSICS_FX
     fy: float = DEFAULT_INTRINSICS_FY
     cx: float = DEFAULT_INTRINSICS_CX

@@ -25,6 +25,11 @@ hub = StreamHub(LITE_MODEL_PATH, FULL_MODEL_PATH)
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    """Manage FastAPI application startup and shutdown for the stream hub.
+
+    Starts the Kinect capture and WebSocket broadcast loop on startup and
+    ensures both are cleanly stopped when the server shuts down.
+    """
     await hub.start()
     try:
         yield
@@ -43,6 +48,14 @@ if DIST_DIR.exists():
 
     @app.get("/{full_path:path}")
     async def serve_spa(full_path: str):
+        """Serve built frontend static files with an SPA fallback to index.html.
+
+        Args:
+            full_path: Request path relative to the frontend distribution directory.
+
+        Returns:
+            FileResponse for the matched asset, or ``index.html`` for client-side routes.
+        """
         requested_file = DIST_DIR / full_path
         if full_path and requested_file.is_file():
             return FileResponse(str(requested_file))

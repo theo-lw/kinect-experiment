@@ -20,6 +20,18 @@ from .constants import (
 
 
 def _load_library(library_name: str, candidate_paths: Sequence[str]) -> ctypes.CDLL:
+    """Load a native shared library from explicit candidate paths or system search paths.
+
+    Args:
+        library_name: Base library name passed to ``ctypes.util.find_library`` as fallback.
+        candidate_paths: Ordered filesystem paths checked before querying the system linker.
+
+    Returns:
+        Loaded ``ctypes.CDLL`` handle for the library.
+
+    Raises:
+        RuntimeError: If the shared library cannot be located in candidate or system paths.
+    """
     for library_path in candidate_paths:
         if os.path.exists(library_path):
             return ctypes.CDLL(library_path)
@@ -30,7 +42,15 @@ def _load_library(library_name: str, candidate_paths: Sequence[str]) -> ctypes.C
 
 
 def reset_kinect_usb_camera() -> bool:
-    """Cleanly resets the Xbox NUI Camera (045e:02ae) USB interface via libusb if needed."""
+    """Reset the Xbox NUI Camera USB interface via libusb to ensure a clean transfer state.
+
+    Enumerates connected USB devices looking for Microsoft Kinect camera vendor/product
+    IDs, issues a USB device reset when found, and sleeps briefly to allow re-enumeration.
+
+    Returns:
+        ``True`` if at least one matching Kinect camera device was successfully reset,
+        otherwise ``False``.
+    """
     try:
         libusb = _load_library(LIBUSB_NAME, LIBUSB_CANDIDATE_PATHS)
         libusb.libusb_get_device_list.argtypes = [
@@ -46,6 +66,8 @@ def reset_kinect_usb_camera() -> bool:
         libusb.libusb_exit.argtypes = [ctypes.c_void_p]
 
         class UsbDeviceDescriptor(ctypes.Structure):
+            """Ctypes layout matching ``struct libusb_device_descriptor``."""
+
             _fields_ = [
                 ("bLength", ctypes.c_uint8),
                 ("bDescriptorType", ctypes.c_uint8),

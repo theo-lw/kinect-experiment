@@ -26,6 +26,13 @@ class AdaptiveLowPassFilter:
         speed_coefficient: float = FILTER_DEFAULT_SPEED_COEFF,
         derivative_cutoff_hz: float = FILTER_DEFAULT_DERIVATIVE_CUTOFF_HZ,
     ) -> None:
+        """Initialize the 1-Euro filter parameters and internal state.
+
+        Args:
+            min_cutoff_hz: Baseline low-pass cutoff frequency (Hz) used when stationary.
+            speed_coefficient: Slope controlling how quickly cutoff rises with speed.
+            derivative_cutoff_hz: Cutoff frequency (Hz) used to smooth the signal derivative.
+        """
         self.min_cutoff_hz = min_cutoff_hz
         self.speed_coefficient = speed_coefficient
         self.derivative_cutoff_hz = derivative_cutoff_hz
@@ -35,10 +42,28 @@ class AdaptiveLowPassFilter:
 
     @staticmethod
     def _smoothing_factor(cutoff_hz: float, dt_sec: float) -> float:
+        """Compute the exponential smoothing factor alpha for a given cutoff and timestep.
+
+        Args:
+            cutoff_hz: Desired low-pass cutoff frequency in Hz.
+            dt_sec: Elapsed time since the previous sample in seconds.
+
+        Returns:
+            Smoothing weight ``alpha`` in ``(0, 1]``.
+        """
         time_constant = 1.0 / (2.0 * math.pi * cutoff_hz)
         return 1.0 / (1.0 + time_constant / max(dt_sec, FILTER_MIN_SMOOTHING_DT_SEC))
 
     def filter(self, value: float, timestamp: float) -> Tuple[float, float]:
+        """Filter an incoming scalar measurement and estimate its smoothed velocity.
+
+        Args:
+            value: Raw scalar sample (e.g., a joint coordinate in meters).
+            timestamp: Monotonic sample timestamp in seconds.
+
+        Returns:
+            Tuple of ``(smoothed_value, smoothed_velocity)`` in units and units/second.
+        """
         if self._prev_value is None or self._prev_timestamp is None:
             self._prev_value = value
             self._prev_velocity = 0.0
